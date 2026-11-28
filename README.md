@@ -63,8 +63,7 @@ Capacitor sync, debug APKs, WebView smoke tests and device setup. See
 | Build, sign and distribute reviewed artifacts           | [Release and distribution](docs/ANDROID_RELEASE_DISTRIBUTION.md) and [first release checklist](docs/ANDROID_FIRST_RELEASE_CHECKLIST.md)   |
 | Configure Google Play or recover signing inputs         | [Play Console setup](docs/ANDROID_PLAY_CONSOLE_SETUP.md) and [keystore backup and recovery](docs/ANDROID_KEYSTORE_BACKUP_AND_RECOVERY.md) |
 
-See the [changelog](CHANGELOG.md) for project history and
-[SECURITY.md](SECURITY.md) for private vulnerability reporting.
+See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
 See the [project license](LICENSE), [REUSE metadata](REUSE.toml) and
 [Third-Party Notices](THIRD-PARTY-NOTICES.md) for licensing and attribution.
 The [schema-3 withdrawal record](docs/release-evidence/2026-07-24-schema-3-artifact-withdrawal.md)

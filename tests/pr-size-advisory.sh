@@ -76,7 +76,6 @@ fi
 grep -Fq "WARNING: PR size advisory threshold exceeded." "$output/invalid-stderr"
 
 policy_files=(
-  "$repo_root/CHANGELOG.md"
   "$repo_root/CONTRIBUTING.md"
   "$repo_root/scripts/preflight.sh"
 )

@@ -5,7 +5,9 @@ SPDX-License-Identifier: CC0-1.0
 
 # Description
 
-Please include a summary of the changes and the related issue. Please also include relevant motivation and context.
+Name the delivered change in the pull request title. Link the related issue
+and explain relevant user, operator, or security impact, breaking changes,
+and any required migration steps.
 
 Fixes # (issue)
 
