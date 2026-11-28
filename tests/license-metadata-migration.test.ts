@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -25,33 +25,17 @@ const obsoleteLicenseExpression = [
 ].join(" AND ");
 const plainAgplSpdxHeader =
   ["SPDX", "License-Identifier"].join("-") + ": AGPL-3.0-or-later";
-const historicalLicenseReferenceLines = [
-  [
-    "CHANGELOG.md:",
-    "- Added `",
-    obsoleteLicenseReference,
-    "` for SecPal-owned AGPL-covered code, fastlane assets, and related metadata, linked the repo docs to the new AGPL section 7(b)/(c) terms, and tightened the Android discovery/about legal footer so it exposes the SecPal attribution terms alongside the existing `Powered by SecPal` notice.",
-  ].join(""),
-].sort();
-
-function gitGrepLines(pattern: string): string[] {
-  return execFileSync("git", ["grep", "-n", "-F", "--", pattern], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  })
-    .trim()
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => line.replace(/^([^:]+):\d+:/, "$1:"));
-}
 
 describe("licensing metadata migration", () => {
-  it("limits obsolete addendum references to explicit historical lines", () => {
-    const obsoleteReferenceLines = gitGrepLines(obsoleteLicenseReference);
-
-    expect(obsoleteReferenceLines.sort()).toEqual(
-      historicalLicenseReferenceLines
+  it("rejects obsolete addendum references in the tracked source", () => {
+    const references = spawnSync(
+      "git",
+      ["grep", "-n", "-F", "--", obsoleteLicenseReference],
+      { cwd: repoRoot, encoding: "utf8" }
     );
+
+    expect(references.error).toBeUndefined();
+    expect(references.status, references.stdout || references.stderr).toBe(1);
     expect(
       existsSync(
         resolve(

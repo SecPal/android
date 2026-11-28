@@ -40,4 +40,3 @@ android/app/src/main/web-assets-fallback.json text eol=lf
 .yamllint.yml export-ignore
 tests/ export-ignore
 docs/ export-ignore
-CHANGELOG.md export-ignore

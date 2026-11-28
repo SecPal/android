@@ -67,14 +67,14 @@ Do not assume instructions from sibling repositories or comment-based inheritanc
 - Quality first. Do not trade correctness, review depth, validation depth, or issue tracking for speed.
 - Keep one topic per change. 1 topic = 1 PR = 1 branch. Do not mix unrelated fixes, features, refactors, docs, or governance cleanup.
 - Never use bypasses such as `--no-verify` or force-push.
-- Update `CHANGELOG.md` in the same change set for real fixes, features, or breaking changes.
 - Keep GitHub-facing communication in English and reference files and lines instead of pasting large code blocks.
 - Do not add AI self-references, generated-by text, promotional AI wording, or AI attribution to commits,
-  pull requests, issues, changelogs, documentation, code comments, UI copy, or release notes unless the task
+  pull requests, issues, documentation, code comments, UI copy, or release notes unless the task
   explicitly requires documenting AI tooling behavior.
 - Keep `SPDX-FileCopyrightText` years current in edited files or companion `.license` sidecars.
-- Domain policy is strict: `secpal.app` for the public homepage and real email addresses, `changelog.secpal.app` for the public changelog site, `apk.secpal.app` for the
-  canonical Android artifact and metadata host, `api.secpal.dev` for the API, `app.secpal.dev` for the PWA/frontend,
+- Domain policy is strict: `secpal.app` for the public homepage and real email addresses,
+  `apk.secpal.app` for the canonical Android artifact and metadata host,
+  `api.secpal.dev` for the API, `app.secpal.dev` for the PWA/frontend,
   `secpal.dev` for dev, staging, testing, and examples, and `app.secpal` only as the Android application identifier;
   `api.secpal.app` remains deprecated and must not be used as a deployable host.
 - After every merge, immediately return the local repo to a ready state:
@@ -123,7 +123,6 @@ At minimum verify:
   behavior-preserving changes identify the appropriate structural,
   characterization, security, or existing evidence
 - the smallest relevant validation for the touched area passed: tests, typecheck, and lint when applicable
-- `CHANGELOG.md` was updated for real changes
 - `SECPAL_SIGNING_FORMAT: SSH`. Preserve existing SSH keys and signing
   configuration. Verify local commits with the configured SSH trust and every
   PR commit through GitHub with `verification.verified == true`.
@@ -192,8 +191,8 @@ At minimum verify:
 - Do not add dependencies or create documentation files unless the task requires them.
 - Because the SecPal project is still under `1.x`, breaking changes are
   acceptable when they remove insecure or obsolete compatibility layers. When
-  taking that route, update tests and `CHANGELOG.md` in the same change set
-  instead of keeping a legacy path alive by default.
+  taking that route, update tests in the same change set and explain the
+  breaking change and any required migration steps in the pull request.
 
 ## Focused development guidance
 

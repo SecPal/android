@@ -290,6 +290,15 @@ describe("preflight", () => {
           expect(result.stdout).toContain(hostname);
         }
       };
+      const retiredHost = ["changelog", "secpal", "app"].join(".");
+      bad(
+        runDomainFixture(
+          "retired-host.js",
+          `const homepage = "https://secpal.app"; const retired = "https://${retiredHost}";`
+        ),
+        [retiredHost]
+      );
+
       writeFileSync(
         join(tempRoot, "theme-color.js"),
         `localStorage.setItem("${storageKey}", "1");\n`

@@ -38,8 +38,9 @@ Keep one reviewable topic in each pull request. Open it as a draft and mark it
 ready after self-review and applicable checks. Follow the
 [repository validation rules](AGENTS.md#required-validation) and the
 [quality workflow](.github/workflows/quality.yml). PR-size reporting is
-advisory. Update the [changelog](CHANGELOG.md) for the changes required by the
-repository instructions.
+advisory. Name the delivered change in the pull request title. Describe
+relevant user, operator, or security impact and any breaking changes or
+required migrations in the description.
 
 Use the SSH signing identity configured for the assignment.
 Verify locally with `git verify-commit HEAD` and verify every PR commit
