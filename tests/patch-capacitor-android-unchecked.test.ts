@@ -620,6 +620,47 @@ public void setAnimation(final PluginCall call) {}
     expect(patchCapacitorHttpInterceptorSource(patched)).toBe(patched);
   });
 
+  it("blocks HTTP on Capacitor 8.6.3 before the shared proxy guard", () => {
+    const proxyGuard = `        if (Bridge.isInternalProxyPath(loadingUrl.getPath()) && !isProxyRequestAllowed(request)) {
+            // Internal proxy routes are only for sub-resources requested at the app's own origin.
+            Logger.warn("Blocked request to internal proxy route: " + loadingUrl);
+            return buildBlockedResponse();
+        }`;
+    const source = `
+    public WebResourceResponse shouldInterceptRequest(WebResourceRequest request) {
+        Uri loadingUrl = request.getUrl();
+
+${proxyGuard}
+
+        if (null != loadingUrl.getPath() && loadingUrl.getPath().startsWith(Bridge.CAPACITOR_HTTP_INTERCEPTOR_START)) {
+            boolean httpEnabled = bridge.getConfig().getPluginConfiguration("CapacitorHttp").getBoolean("enabled", false);
+            if (!httpEnabled) {
+                return null;
+            }
+            Logger.debug("Handling CapacitorHttp request: " + loadingUrl);
+            try {
+                return handleCapacitorHttpRequest(request);
+            } catch (Exception e) {
+                Logger.error(e.getLocalizedMessage());
+                return null;
+            }
+        }
+
+        PathHandler handler;
+    }
+`;
+
+    const patched = patchCapacitorHttpInterceptorSource(source);
+
+    const httpBlock = patched.indexOf(
+      "Blocked direct Capacitor native HTTP interceptor request"
+    );
+    expect(httpBlock).toBeGreaterThan(-1);
+    expect(httpBlock).toBeLessThan(patched.indexOf(proxyGuard));
+    expect(patched).not.toContain("handleCapacitorHttpRequest(request)");
+    expect(patchCapacitorHttpInterceptorSource(patched)).toBe(patched);
+  });
+
   it("fails closed when comments interrupt the native HTTP interceptor pattern", () => {
     const source = `
         if (null != loadingUrl.getPath() && loadingUrl.getPath().startsWith(Bridge.CAPACITOR_HTTP_INTERCEPTOR_START)) {

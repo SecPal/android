@@ -178,10 +178,12 @@ const hardenedPluginExport = `        for (PluginHandle plugin : plugins) {
 
             lines.add(`;
 const systemBarsPluginMethods = ["hide", "setAnimation", "setStyle", "show"];
-const upstreamCapacitorHttpInterceptor = `        if (null != loadingUrl.getPath() && loadingUrl.getPath().startsWith(Bridge.CAPACITOR_HTTP_INTERCEPTOR_START)) {
-            // Only fetch/XHR should reach the proxy; a document would run remote content at the app origin.
-            boolean httpEnabled = bridge.getConfig().getPluginConfiguration("CapacitorHttp").getBoolean("enabled", false);
-            if (!httpEnabled || isDocumentRequest(request)) {
+const upstreamCapacitorHttpInterceptor = (
+  guard,
+  comment = ""
+) => `        if (null != loadingUrl.getPath() && loadingUrl.getPath().startsWith(Bridge.CAPACITOR_HTTP_INTERCEPTOR_START)) {
+${comment}            boolean httpEnabled = bridge.getConfig().getPluginConfiguration("CapacitorHttp").getBoolean("enabled", false);
+            if (${guard}) {
                 return null;
             }
             Logger.debug("Handling CapacitorHttp request: " + loadingUrl);
@@ -191,6 +193,11 @@ const upstreamCapacitorHttpInterceptor = `        if (null != loadingUrl.getPath
                 Logger.error(e.getLocalizedMessage());
                 return null;
             }
+        }`;
+const upstreamProxyRouteGuard = `        if (Bridge.isInternalProxyPath(loadingUrl.getPath()) && !isProxyRequestAllowed(request)) {
+            // Internal proxy routes are only for sub-resources requested at the app's own origin.
+            Logger.warn("Blocked request to internal proxy route: " + loadingUrl);
+            return buildBlockedResponse();
         }`;
 const hardenedCapacitorHttpInterceptor = `        if (null != loadingUrl.getPath() && loadingUrl.getPath().startsWith(Bridge.CAPACITOR_HTTP_INTERCEPTOR_START)) {
             Logger.warn("Blocked direct Capacitor native HTTP interceptor request");
@@ -514,20 +521,28 @@ export function patchCapacitorHttpInterceptorSource(source) {
       "Expected Capacitor native HTTP interceptor pattern was not found"
     );
   }
-  if (
-    !sourceWithoutComments.includes(
-      stripJavaComments(upstreamCapacitorHttpInterceptor)
-    )
-  ) {
-    throw new Error(
-      "Expected Capacitor native HTTP interceptor pattern was not found"
-    );
-  }
+  // Keep the shared file/content protection in 8.6.3. Reject HTTP first so
+  // the request cannot fall through to the WebView or log its target URL.
+  const newerInterceptor = `${upstreamProxyRouteGuard}
 
-  const patchedSource = source.replace(
-    upstreamCapacitorHttpInterceptor,
-    hardenedCapacitorHttpInterceptor
+${upstreamCapacitorHttpInterceptor("!httpEnabled")}`;
+  const olderInterceptor = upstreamCapacitorHttpInterceptor(
+    "!httpEnabled || isDocumentRequest(request)",
+    "            // Only fetch/XHR should reach the proxy; a document would run remote content at the app origin.\n"
   );
+  const patchedSource = sourceWithoutComments.includes(
+    stripJavaComments(newerInterceptor)
+  )
+    ? source.replace(
+        newerInterceptor,
+        `${hardenedCapacitorHttpInterceptor}
+
+${upstreamProxyRouteGuard}`
+      )
+    : sourceWithoutComments.includes(stripJavaComments(olderInterceptor))
+      ? source.replace(olderInterceptor, hardenedCapacitorHttpInterceptor)
+      : source;
+
   if (
     patchedSource === source ||
     stripJavaComments(patchedSource).includes(
