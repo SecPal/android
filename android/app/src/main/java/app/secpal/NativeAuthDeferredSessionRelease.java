@@ -22,6 +22,11 @@ final class NativeAuthDeferredSessionRelease {
         this.transport = transport;
     }
 
+    boolean releases(String origin, String authority) throws TokenStorageException {
+        return origin != null && authority != null && journal.pending().stream()
+            .anyMatch(release -> release.origin.equals(origin) && release.authority.equals(authority));
+    }
+
     void drain(String activeAuthority, NativeAuthHttpClient.CancellationSignal cancellation)
         throws TokenStorageException {
         for (NativeAuthSessionReleaseJournal.Release release : journal.pending()) {

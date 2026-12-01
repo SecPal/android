@@ -45,6 +45,7 @@ public class SecPalNativeAuthPlugin extends Plugin {
     private static final String ANDROID_PUSH_TOKEN_ERROR_EVENT = "androidPushTokenError";
     private static final String NATIVE_AUTH_LIFECYCLE_CHANGED_EVENT =
         "nativeAuthLifecycleChanged";
+    private static final String DEFERRED_SESSION_RELEASE_REQUEST = "deferred-session-release";
     private static final String VAULT_ROOT_KEY_BRIDGE_UNSUPPORTED_MESSAGE =
         "Android offline vault root keys cannot be bridged into WebView JavaScript";
     private static final String VAULT_ROOT_KEY_BRIDGE_UNSUPPORTED_CODE =
@@ -159,10 +160,17 @@ public class SecPalNativeAuthPlugin extends Plugin {
 
     private void retryDeferredSessionRelease() {
         NativeAuthHttpClient.CancellationSignal cancellation = new NativeAuthHttpClient.CancellationSignal();
-        taskExecutor.submitAuthenticated("deferred-session-release", 0, () -> {
+        taskExecutor.submitAuthenticated(DEFERRED_SESSION_RELEASE_REQUEST, 0, () -> {
             try {
                 androidPushRebindCoordinator.cleanup(cancellation);
-                deferredSessionRelease.drain(tokenStorage.getToken(), cancellation);
+                String authority = tokenStorage.getToken();
+                if (deferredSessionRelease.releases(apiBaseUrl, authority)) {
+                    // A restart may have occurred after push cleanup was committed
+                    // and before the matching active credential was removed.
+                    invalidateAuthenticationRequest(DEFERRED_SESSION_RELEASE_REQUEST, cancellation, () -> {});
+                    authority = tokenStorage.getToken();
+                }
+                deferredSessionRelease.drain(authority, cancellation);
             } catch (TokenStorageException exception) {
                 // Unreadable state cannot authorize a logout or removal from the journal.
             }
@@ -2049,20 +2057,27 @@ public class SecPalNativeAuthPlugin extends Plugin {
         Runnable completion
     ) {
         if (authenticationRejected) {
-            taskExecutor.runRejectedSessionTransition(requestId, () -> {
-                boolean pushCleaned = invalidationCoordinator.invalidateRejected(apiBaseUrl, cancellation);
-                if (!pushCleaned) {
-                    Logger.warn("Android authenticated push teardown remains pending");
-                }
-                completion.run();
-                JSObject state = new JSObject();
-                state.put("sessionInvalidated", true);
-                notifyListeners(NATIVE_AUTH_LIFECYCLE_CHANGED_EVENT, state, true);
-            });
+            invalidateAuthenticationRequest(requestId, cancellation, completion);
             retryDeferredSessionRelease();
         } else {
             taskExecutor.completeAuthenticated(requestId, completion);
         }
+    }
+
+    private void invalidateAuthenticationRequest(
+        String requestId,
+        NativeAuthHttpClient.CancellationSignal cancellation,
+        Runnable completion
+    ) {
+        taskExecutor.runRejectedSessionTransition(requestId, () -> {
+            if (!invalidationCoordinator.invalidateRejected(apiBaseUrl, cancellation)) {
+                Logger.warn("Android authenticated push teardown remains pending");
+            }
+            completion.run();
+            JSObject state = new JSObject();
+            state.put("sessionInvalidated", true);
+            notifyListeners(NATIVE_AUTH_LIFECYCLE_CHANGED_EVENT, state, true);
+        });
     }
 
     private void requireNetworkConnection() throws NetworkUnavailableException {

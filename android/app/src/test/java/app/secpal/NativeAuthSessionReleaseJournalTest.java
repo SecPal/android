@@ -95,6 +95,9 @@ public class NativeAuthSessionReleaseJournalTest {
             }
             throw new IOException("Retry");
         });
+        assertTrue(releases.releases(otherOrigin, "synthetic-current-authority"));
+        assertFalse(releases.releases(ORIGIN, "synthetic-current-authority"));
+        assertFalse(releases.releases(otherOrigin, "unrelated-active-authority"));
 
         releases.drain("synthetic-current-authority", new NativeAuthHttpClient.CancellationSignal());
 
