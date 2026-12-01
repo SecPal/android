@@ -68,6 +68,41 @@ export interface AndroidPushRegistrationState {
   disabledError: AndroidPushRegistrationDisabledError | null;
 }
 
+export interface NativeMembershipContext {
+  preference: "ask" | "resume_last";
+  memberships: {
+    membership_id: string;
+    tenant_name: string;
+    status: "active" | "planned";
+    selected: boolean;
+    employee_id?: string;
+  }[];
+}
+
+type MembershipCoverage = "none" | "scoped" | "tenant";
+type MembershipResourceKind = "customer" | "site" | "employee";
+interface MembershipAuthorizationContext {
+  membership_id: string;
+  checked_at: string;
+  expires_at: string;
+}
+
+interface MembershipUiAuthorization {
+  authorization: {
+    context: MembershipAuthorizationContext;
+    collections: Record<string, MembershipCoverage>;
+    administration: Record<string, MembershipCoverage>;
+    targetless_actions: string[];
+  } | null;
+}
+
+interface MembershipResourceUiAuthorization {
+  authorization: {
+    context: MembershipAuthorizationContext;
+    actions: string[];
+  } | null;
+}
+
 export interface NativeAuthBridge {
   login(credentials: AuthCredentials): Promise<unknown>;
   loginWithPasskey?(): Promise<unknown>;
@@ -77,6 +112,13 @@ export interface NativeAuthBridge {
   ): Promise<NativePasskeyRegistrationCredential>;
   logout(): Promise<void>;
   getCurrentUser(): Promise<unknown>;
+  getMembershipContext(): Promise<NativeMembershipContext>;
+  selectMembership(membershipId: string): Promise<NativeMembershipContext>;
+  getMembershipUiAuthorization(): Promise<MembershipUiAuthorization>;
+  getMembershipResourceUiAuthorization(
+    resourceKind: MembershipResourceKind,
+    resourceId: string
+  ): Promise<MembershipResourceUiAuthorization>;
   isNetworkAvailable(): Promise<boolean>;
   getAndroidPushRegistrationState(): Promise<AndroidPushRegistrationState>;
   request(
@@ -110,6 +152,15 @@ interface SecPalNativeAuthPlugin {
   }): Promise<{ credential: NativePasskeyRegistrationCredential }>;
   logout(): Promise<void>;
   getCurrentUser(): Promise<unknown>;
+  getMembershipContext(): Promise<NativeMembershipContext>;
+  selectMembership(options: {
+    membershipId: string;
+  }): Promise<NativeMembershipContext>;
+  getMembershipUiAuthorization(): Promise<MembershipUiAuthorization>;
+  getMembershipResourceUiAuthorization(options: {
+    resourceKind: MembershipResourceKind;
+    resourceId: string;
+  }): Promise<MembershipResourceUiAuthorization>;
   isNetworkAvailable(): Promise<{ available?: boolean }>;
   request(options: {
     requestId: string;
@@ -172,6 +223,21 @@ export function createNativeAuthBridge(): NativeAuthBridge {
     },
     getCurrentUser() {
       return secPalNativeAuthPlugin.getCurrentUser();
+    },
+    getMembershipContext() {
+      return secPalNativeAuthPlugin.getMembershipContext();
+    },
+    selectMembership(membershipId) {
+      return secPalNativeAuthPlugin.selectMembership({ membershipId });
+    },
+    getMembershipUiAuthorization() {
+      return secPalNativeAuthPlugin.getMembershipUiAuthorization();
+    },
+    getMembershipResourceUiAuthorization(resourceKind, resourceId) {
+      return secPalNativeAuthPlugin.getMembershipResourceUiAuthorization({
+        resourceKind,
+        resourceId,
+      });
     },
     async isNetworkAvailable() {
       const result = await secPalNativeAuthPlugin.isNetworkAvailable();

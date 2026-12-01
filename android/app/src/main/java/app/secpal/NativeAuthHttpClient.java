@@ -12,6 +12,7 @@ import android.util.JsonToken;
 
 import com.getcapacitor.JSObject;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -26,13 +27,33 @@ import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.text.ParsePosition;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 class NativeAuthHttpClient {
+    private static final String MEMBERSHIP_UI_AUTHORIZATION = "/v1/auth/membership-context/ui-authorization";
+    private static final long MEMBERSHIP_PROJECTION_MAX_LEASE_MILLIS = TimeUnit.SECONDS.toMillis(30);
+    private static final Set<String> MEMBERSHIP_COLLECTIONS = Set.of(
+        "customers", "sites", "employees", "establishments", "activity_logs"
+    );
+    private static final Set<String> MEMBERSHIP_ADMINISTRATION = Set.of(
+        "read", "assign_permission", "assign_role", "assign_scope", "revoke"
+    );
+    private static final Set<String> MEMBERSHIP_TARGETLESS_ACTIONS = Set.of(
+        "customers.create", "sites.create", "employees.create", "memberships.invite"
+    );
+    private static final Set<String> MEMBERSHIP_RESOURCE_ACTIONS = Set.of(
+        "customers.transactional_edit", "customers.delete", "sites.update", "sites.delete",
+        "employees.update", "employees.delete", "onboarding.confirm"
+    );
     static final int CONNECT_TIMEOUT_MILLIS = 15_000;
     static final int READ_TIMEOUT_MILLIS = 15_000;
     static final int WRITE_TIMEOUT_MILLIS = 15_000;
@@ -47,6 +68,9 @@ class NativeAuthHttpClient {
     private static final int CURRENT_USER_READ_TIMEOUT_MILLIS = 3000;
     private static final Pattern REQUEST_BODY_BASE64_PATTERN = Pattern.compile(
         "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+    );
+    private static final Pattern MEMBERSHIP_UUID = Pattern.compile(
+        "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
     );
     private static final ScheduledThreadPoolExecutor WRITE_DEADLINE_SCHEDULER =
         createWriteDeadlineScheduler();
@@ -139,6 +163,118 @@ class NativeAuthHttpClient {
         );
 
         return JSObject.fromJSONObject(response);
+    }
+
+    JSObject getMembershipContext(String baseUrl, String token, CancellationSignal cancellation)
+        throws IOException, JSONException, NativeAuthHttpException {
+        return readMembershipContext(baseUrl, token, cancellation).context();
+    }
+
+    MembershipRead readMembershipContext(String baseUrl, String token, CancellationSignal cancellation)
+        throws IOException, JSONException, NativeAuthHttpException {
+        RequestResponse response = membershipRequest(
+            baseUrl, "/v1/auth/membership-context", "GET", null, token, cancellation
+        );
+        requireAdoptionStatus(response, 200);
+        String revision = response.getAdoptionRevision();
+        return new MembershipRead(
+            parseMembershipContext(new JSONObject(response.getResponseBodyAsString())),
+            revision == null ? null : membershipUuid(revision)
+        );
+    }
+
+    record MembershipRead(JSObject context, String revision) {}
+
+    JSObject getMembershipUiAuthorization(String baseUrl, String token, CancellationSignal cancellation)
+        throws IOException, JSONException, NativeAuthHttpException {
+        return membershipAuthorization(baseUrl, token, MEMBERSHIP_UI_AUTHORIZATION, false, cancellation);
+    }
+
+    JSObject getMembershipResourceUiAuthorization(
+        String baseUrl, String token, String kind, Object id, CancellationSignal cancellation
+    ) throws IOException, JSONException, NativeAuthHttpException {
+        if (!("customer".equals(kind) || "site".equals(kind) || "employee".equals(kind))) {
+            throw new JSONException("Invalid Android authorization resource kind");
+        }
+        String resource = MEMBERSHIP_UI_AUTHORIZATION + "/" + kind + "/" + membershipUuid(id);
+        return membershipAuthorization(baseUrl, token, resource, true, cancellation);
+    }
+
+    private JSObject membershipAuthorization(
+        String baseUrl, String token, String path, boolean resource, CancellationSignal cancellation
+    ) throws IOException, JSONException, NativeAuthHttpException {
+        String selected = selectedMembership(getMembershipContext(baseUrl, token, cancellation));
+        if (selected == null) {
+            return unavailableMembershipAuthorization();
+        }
+        JSONObject response = sendJsonRequest(baseUrl, path, "GET", null, token, cancellation);
+        return parseMembershipAuthorization(response, selected, resource, System.currentTimeMillis());
+    }
+
+    String prepareMembership(
+        String baseUrl, String token, String revision, String target, CancellationSignal cancellation
+    ) throws IOException, JSONException, NativeAuthHttpException {
+        RequestResponse response = membershipRequest(
+            baseUrl, "/v1/auth/token/membership-context", "PUT",
+            new JSONObject().put("membership_id", membershipUuid(target)).put("revision", membershipUuid(revision)),
+            token, cancellation
+        );
+        if (response.getStatusCode() == 409 && "MEMBERSHIP_UNAVAILABLE".equals(
+            new JSONObject(response.getResponseBodyAsString()).opt("code")
+        )) {
+            throw new UnavailableMembershipException();
+        }
+        requireAdoptionStatus(response, 200);
+        JSONObject body = new JSONObject(response.getResponseBodyAsString());
+        Object value = body.get("token");
+        if (body.length() != 2 || !(value instanceof String candidate)
+            || candidate.isBlank() || !candidate.equals(candidate.trim()) || candidate.equals(token)
+            || candidate.length() > AndroidPushIdentityStorage.MAX_AUTH_TOKEN_CHARACTERS) {
+            throw new JSONException("Invalid Android membership candidate");
+        }
+        membershipTimestamp(body.get("prepare_expires_at"));
+        return candidate;
+    }
+
+    void confirmMembership(String origin, String candidate, String revision, CancellationSignal cancellation)
+        throws IOException, JSONException, NativeAuthHttpException {
+        requireAdoptionStatus(membershipRequest(
+            origin, adoptionPath(revision) + "/confirm", "POST", null, candidate, cancellation
+        ), 204);
+    }
+
+    void cancelMembership(String origin, String credential, String revision, CancellationSignal cancellation)
+        throws IOException, JSONException, NativeAuthHttpException {
+        requireAdoptionStatus(membershipRequest(
+            origin, adoptionPath(revision), "DELETE", null, credential, cancellation
+        ), 204);
+    }
+
+    private static String adoptionPath(String revision) throws JSONException {
+        return "/v1/auth/token/membership-context/adoptions/" + membershipUuid(revision);
+    }
+
+    private RequestResponse membershipRequest(
+        String origin, String path, String method, JSONObject body, String credential, CancellationSignal cancellation
+    ) throws IOException, NativeAuthHttpException {
+        return sendRequest(
+            origin, path, method, body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
+            credential, "application/json", "application/json", null, false,
+            NativeAuthRequestPolicy.ResponseKind.JSON, MAX_DEDICATED_JSON_RESPONSE_BODY_BYTES, cancellation
+        );
+    }
+
+    private static void requireAdoptionStatus(RequestResponse response, int expected)
+        throws NativeAuthHttpException {
+        if (response.getStatusCode() != expected) {
+            throw new NativeAuthHttpException("Android membership adoption operation failed", response.getStatusCode());
+        }
+    }
+
+    static final class UnavailableMembershipException extends NativeAuthHttpException {
+        UnavailableMembershipException() {
+            super("This membership is unavailable", 409);
+        }
     }
 
     void logout(String baseUrl, String token) throws IOException, JSONException, NativeAuthHttpException {
@@ -440,7 +576,9 @@ class NativeAuthHttpClient {
                 statusCode,
                 responseBody,
                 connection.getContentType(),
-                etag
+                etag,
+                "/v1/auth/membership-context".equals(path)
+                    ? connection.getHeaderField("SecPal-Adoption-Revision") : null
             );
         } catch (IOException exception) {
             if (exception instanceof NativeAuthCancelledException) {
@@ -613,6 +751,120 @@ class NativeAuthHttpClient {
 
     static LoginResponse parseLoginResponse(JSONObject response) throws JSONException {
         return new LoginResponse(response.getString("token"), JSObject.fromJSONObject(response.getJSONObject("user")));
+    }
+
+    static JSObject parseMembershipContext(JSONObject response) throws JSONException {
+        Object preference = response.get("preference");
+        if (response.length() != 2 || !("ask".equals(preference) || "resume_last".equals(preference))) {
+            throw new JSONException("Invalid Android membership context");
+        }
+        JSONArray memberships = response.getJSONArray("memberships");
+        Set<String> ids = new HashSet<>();
+        boolean selectedActive = false;
+        for (int index = 0; index < memberships.length(); index++) {
+            JSONObject row = memberships.getJSONObject(index);
+            Object status = row.get("status");
+            Object tenantName = row.get("tenant_name");
+            Object selected = row.get("selected");
+            boolean hasEmployee = row.has("employee_id");
+            if (row.length() != (hasEmployee ? 5 : 4)
+                || !(tenantName instanceof String name) || name.isEmpty()
+                || !("active".equals(status) || "planned".equals(status))
+                || !(selected instanceof Boolean chosen)
+                || !ids.add(membershipUuid(row.get("membership_id")))
+                || (chosen && (!"active".equals(status) || selectedActive))) {
+                throw new JSONException("Invalid Android membership entry");
+            }
+            if (hasEmployee) {
+                membershipUuid(row.get("employee_id"));
+            }
+            selectedActive |= chosen;
+        }
+        return JSObject.fromJSONObject(response);
+    }
+
+    static String selectedMembership(JSONObject context) throws JSONException {
+        JSONArray members = context.getJSONArray("memberships");
+        for (int index = 0; index < members.length(); index++) {
+            JSONObject member = members.getJSONObject(index);
+            if (Boolean.TRUE.equals(member.get("selected"))) {
+                return member.getString("membership_id");
+            }
+        }
+        return null;
+    }
+
+    private static JSObject unavailableMembershipAuthorization() throws JSONException {
+        return JSObject.fromJSONObject(new JSONObject().put("authorization", JSONObject.NULL));
+    }
+
+    static JSObject parseMembershipAuthorization(JSONObject response, String selected, boolean resource, long now)
+        throws JSONException {
+        if (response.length() != 1 || !response.has("authorization")) {
+            throw new JSONException("Invalid Android membership authorization response");
+        }
+        if (response.isNull("authorization")) {
+            return unavailableMembershipAuthorization();
+        }
+        JSONObject authorization = response.getJSONObject("authorization");
+        JSONObject context = authorization.getJSONObject("context");
+        long checked = membershipTimestamp(context.get("checked_at"));
+        long expiry = membershipTimestamp(context.get("expires_at"));
+        if (context.length() != 3 || !selected.equals(membershipUuid(context.get("membership_id")))
+            || expiry <= checked || expiry <= now || expiry - checked > MEMBERSHIP_PROJECTION_MAX_LEASE_MILLIS) {
+            return unavailableMembershipAuthorization();
+        }
+        if (authorization.length() != (resource ? 2 : 4)) {
+            throw new JSONException("Invalid Android membership authorization fields");
+        }
+        if (!resource) {
+            validateScopeCoverage(authorization.getJSONObject("collections"), MEMBERSHIP_COLLECTIONS);
+            validateScopeCoverage(authorization.getJSONObject("administration"), MEMBERSHIP_ADMINISTRATION);
+        }
+        JSONArray actions = authorization.getJSONArray(resource ? "actions" : "targetless_actions");
+        Set<String> allowedActions = resource ? MEMBERSHIP_RESOURCE_ACTIONS : MEMBERSHIP_TARGETLESS_ACTIONS;
+        Set<String> seen = new HashSet<>();
+        for (int index = 0; index < actions.length(); index++) {
+            if (!(actions.get(index) instanceof String name) || !allowedActions.contains(name) || !seen.add(name)) {
+                throw new JSONException("Invalid Android membership authorization action");
+            }
+        }
+        return JSObject.fromJSONObject(response);
+    }
+
+    private static void validateScopeCoverage(JSONObject coverage, Set<String> requiredKeys) throws JSONException {
+        if (coverage.length() != requiredKeys.size()) {
+            throw new JSONException("Invalid Android membership authorization coverage");
+        }
+        for (String key : requiredKeys) {
+            Object value = coverage.opt(key);
+            if (!("none".equals(value) || "scoped".equals(value) || "tenant".equals(value))) {
+                throw new JSONException("Invalid Android membership authorization coverage");
+            }
+        }
+    }
+
+    private static long membershipTimestamp(Object value) throws JSONException {
+        if (!(value instanceof String timestamp)
+            || !timestamp.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")) {
+            throw new JSONException("Invalid Android membership authorization timestamp");
+        }
+        var time = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssX", Locale.ROOT);
+        time.setLenient(false);
+        var position = new ParsePosition(0);
+        Date parsed = time.parse(timestamp, position);
+        if (parsed == null || position.getIndex() != timestamp.length()) {
+            throw new JSONException("Invalid Android membership authorization timestamp");
+        }
+        return parsed.getTime();
+    }
+
+    static String membershipUuid(Object value) throws JSONException {
+        if (!(value instanceof String id)
+            || !MEMBERSHIP_UUID.matcher(id).matches()) {
+            throw new JSONException("Invalid Android membership identifier");
+        }
+        return id;
     }
 
     static PasskeyChallenge parsePasskeyChallengeResponse(JSONObject response)
@@ -940,13 +1192,17 @@ class NativeAuthHttpClient {
         private final byte[] responseBody;
         private final String contentType;
         private final String etag;
+        private final String adoptionRevision;
 
-        RequestResponse(int statusCode, byte[] responseBody, String contentType, String etag) {
+        RequestResponse(int statusCode, byte[] responseBody, String contentType, String etag, String adoptionRevision) {
             this.statusCode = statusCode;
             this.responseBody = responseBody;
             this.contentType = contentType;
             this.etag = etag;
+            this.adoptionRevision = adoptionRevision;
         }
+
+        String getAdoptionRevision() { return adoptionRevision; }
 
         String getEtag() { return etag; }
 

@@ -80,8 +80,8 @@ start() {
   run_api php artisan identity:bootstrap synthetic-test 1 --force
   mark fixture_account
   run_api php artisan identity:seed-preview < "$state/account-password"
-  mark fixture_minimal_authority
-  run_api php <<'PHP'
+  mark fixture_membership_authority
+  (cd "$api" && php) > "$state/memberships.json" 2>> "$state/initialization.log" <<'PHP'
 <?php
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
@@ -89,8 +89,50 @@ $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 $at = now()->toImmutable();
 $assignments = $app->make(App\Repositories\AccessAssignmentRepository::class);
 App\Models\AccessAssignment::all()->each(fn ($grant) => $assignments->revoke($grant, $at));
-exit(App\Models\AccessAssignment::whereNull('revoked_at')->exists() ? 1 : 0);
+if (App\Models\AccessAssignment::whereNull('revoked_at')->exists()) {
+    exit(1);
+}
+$account = $app->make(App\Services\GlobalIdentity\GlobalIdentityAccounts::class)->find('test@example.com');
+$tenants = $app->make(App\Services\TenantProvisioner::class);
+$memberships = $app->make(App\Services\TenantMembershipService::class);
+$existing = App\Models\Tenant::query()->sole();
+$second = $tenants->create('Android smoke second Tenant')->tenant_id;
+$future = $tenants->create('Android smoke planned Tenant')->tenant_id;
+$customer = static function (int $tenant, string $name): string {
+    return App\Models\Customer::query()->create([
+        'tenant_id' => $tenant,
+        'name' => $name,
+        'customer_number' => App\Models\Customer::generateCustomerNumber($tenant),
+        'billing_address' => ['street' => 'Fixture Street 1', 'city' => 'Berlin', 'postal_code' => '10115', 'country' => 'DE'],
+        'is_active' => true,
+    ])->id;
+};
+$firstCustomer = $customer($existing->id, 'Android smoke first Customer');
+$secondCustomer = $customer($second, 'Android smoke second Customer');
+$restrictedCustomer = $customer($second, 'Android smoke inaccessible Customer');
+$grant = static function (int $tenant, App\Services\Access\AccessScope $scope, $starts) use ($account, $memberships, $assignments): string {
+    $member = $memberships->link($tenant, $account->id, null);
+    return $memberships->change($tenant, $account->id, static function ($current) use ($assignments, $scope, $starts): void {
+        $assignments->issue($current, null, App\Services\Access\AccessAssignmentInput::permission(
+            'customers.read', [$scope], $starts, null
+        ), []);
+    })->id;
+};
+echo json_encode([
+    'first' => [
+        'membership' => $grant($existing->id, App\Services\Access\AccessScope::customer($firstCustomer), $at),
+        'customer' => $firstCustomer,
+        'deniedCustomers' => [$secondCustomer],
+    ],
+    'second' => [
+        'membership' => $grant($second, App\Services\Access\AccessScope::customer($secondCustomer), $at),
+        'customer' => $secondCustomer,
+        'deniedCustomers' => [$firstCustomer, $restrictedCustomer],
+    ],
+    'planned' => $grant($future, App\Services\Access\AccessScope::tenant(), $at->addDay()),
+], JSON_THROW_ON_ERROR);
 PHP
+  jq -e '(.first.membership != .second.membership) and (.planned | type == "string")' "$state/memberships.json" >/dev/null
   mark fixture_scheduler
   run_api php artisan schedule:run --no-interaction --whisper
   launch_api scheduler schedule:work --no-interaction --whisper
@@ -106,11 +148,13 @@ RUN apk add --no-cache --upgrade 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'
 DOCKERFILE
   touch "$state/proxy-image-owned"
   mark fixture_tls_proxy
+  mkdir -m 755 "$state/faults"
   cat > "$state/nginx.conf" <<NGINX
 pid /tmp/nginx.pid;
 error_log stderr crit;
 events {}
 http {
+    log_format confirmation_status '\$status';
     access_log off;
     server {
         listen 127.0.0.1:$https_port ssl;
@@ -118,10 +162,20 @@ http {
         ssl_certificate /fixture/https.pem;
         ssl_certificate_key /fixture/https.key;
         ssl_protocols TLSv1.2 TLSv1.3;
+        proxy_set_header Host \$http_host;
+        proxy_set_header X-Forwarded-Proto https;
         location / {
             proxy_pass http://127.0.0.1:$api_port;
-            proxy_set_header Host \$http_host;
-            proxy_set_header X-Forwarded-Proto https;
+        }
+        location = /v1/auth/token/membership-context {
+            if (-f /fixture/faults/prepare) { set \$limit_rate 1; }
+            proxy_pass http://127.0.0.1:$api_port;
+        }
+        location ~ ^/v1/auth/token/membership-context/adoptions/[0-9a-f-]+/confirm\$ {
+            access_log /dev/stdout confirmation_status;
+            if (-f /fixture/faults/before-confirm) { return 503; }
+            if (-f /fixture/faults/confirm) { set \$limit_rate 1; }
+            proxy_pass http://127.0.0.1:$api_port;
         }
     }
 }
@@ -129,6 +183,7 @@ NGINX
   docker run --detach --rm --name "$proxy" --network host --entrypoint nginx \
     -v "$state/nginx.conf:/fixture/nginx.conf:ro" -v "$state/https.pem:/fixture/https.pem:ro" \
     -v "$state/https.key:/fixture/https.key:ro" \
+    -v "$state/faults:/fixture/faults:ro" \
     "$proxy_image" \
     -c /fixture/nginx.conf -g 'daemon off;' >/dev/null
 
@@ -249,6 +304,77 @@ assert_tokens() {
   printf 'Synthetic API access tokens: %s\n' "$count"
 }
 
+assert_credential() {
+  mark "fixture_credential_$1"
+  local current previous
+  current="$(docker exec "$postgres" psql -X -At -v ON_ERROR_STOP=1 -U secpal_smoke -d secpal_android_smoke \
+    -c 'SELECT id FROM personal_access_tokens')"
+  [[ "$current" =~ ^[1-9][0-9]*$ ]]
+  case "$1" in
+    initial) ;;
+    replaced)
+      previous="$(<"$state/credential-id")"
+      [[ "$current" != "$previous" ]]
+      ;;
+    unchanged) [[ "$current" == "$(<"$state/credential-id")" ]] ;;
+    *) return 2 ;;
+  esac
+  printf '%s\n' "$current" > "$state/credential-id"
+}
+
+adoption_fault() {
+  local operation="$1" phase="$2"
+  case "$phase" in prepare|before-confirm|confirm) ;; *) return 2 ;; esac
+  mark "fixture_adoption_${phase}_${operation}"
+  local marker="$state/faults/$phase"
+  case "$operation" in
+    arm)
+      test ! -e "$marker"
+      touch "$marker"
+      ;;
+    clear)
+      rm -- "$marker"
+      ;;
+    await)
+      local previous
+      previous="$(<"$state/credential-id")"
+      [[ "$previous" =~ ^[1-9][0-9]*$ ]]
+      local query
+      case "$phase" in
+        prepare|before-confirm)
+          query="SELECT count(*) FROM native_credential_adoptions WHERE credential_id = $previous AND candidate_id IS NOT NULL"
+          ;;
+        confirm)
+          query="SELECT count(*) FROM native_credential_adoptions WHERE credential_id <> $previous AND confirmed_revision IS NOT NULL"
+          ;;
+      esac
+      local deadline=$((SECONDS + 30))
+      until [[ "$(docker exec "$postgres" psql -X -At -v ON_ERROR_STOP=1 \
+        -U secpal_smoke -d secpal_android_smoke -c "$query")" == 1 ]]; do
+        (( SECONDS < deadline ))
+        sleep 0.2
+      done
+      if [[ "$phase" == before-confirm ]]; then
+        local status_log
+        until status_log="$(docker logs "$proxy" 2>/dev/null)" && grep -Fxq 503 <<< "$status_log"; do
+          (( SECONDS < deadline ))
+          sleep 0.2
+        done
+      fi
+      ;;
+    *) return 2 ;;
+  esac
+}
+
+assert_adoptions_settled() {
+  mark fixture_adoption_settled
+  local count
+  count="$(docker exec "$postgres" psql -X -At -v ON_ERROR_STOP=1 -U secpal_smoke -d secpal_android_smoke \
+    -c 'SELECT count(*) FROM native_credential_adoptions WHERE candidate_id IS NOT NULL')"
+  test "$count" = 0
+}
+
+
 cleanup() {
   stage=fixture_cleanup
   if [[ ! -d "$state" ]]; then return; fi
@@ -294,6 +420,9 @@ if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   case "${1:-}" in
     start) start ;;
     assert-tokens) assert_tokens "${2:?}" ;;
+    assert-credential) assert_credential "${2:?}" ;;
+    adoption-fault) adoption_fault "${2:?}" "${3:?}" ;;
+    assert-adoptions-settled) assert_adoptions_settled ;;
     cleanup) cleanup ;;
     *) exit 2 ;;
   esac

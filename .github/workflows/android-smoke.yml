@@ -71,7 +71,12 @@ on:
       - "tests/webview-*.test.ts"
   schedule:
     - cron: "43 4 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Exact signed Android issue-branch revision for the isolated membership journey
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -96,9 +101,9 @@ jobs:
       SECPAL_WEBVIEW_DEVTOOLS_URL: http://127.0.0.1:9223/json/list
       SECPAL_WEBVIEW_TARGET_PATTERN: app\.secpal\.dev
       SMOKE_STEP_FILE: ${{ github.workspace }}/android-smoke-step.txt
-      SECPAL_SMOKE_API_SHA: b3694d9fbacf49dbafc71c959b74fed0243769f9
+      SECPAL_SMOKE_API_SHA: 1f2cf2d35a3f479c8c205e2d81b82244be688f11
 
-    steps:
+    steps: &authenticated-journey
       - &checkout-android
         name: Checkout Android repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -107,6 +112,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify protected Android source
+        if: github.job == 'smoke'
         shell: bash
         run: |
           set -euo pipefail
@@ -119,6 +125,22 @@ jobs:
             echo "::error::Android smoke requires the exact protected main revision."
             exit 1
           fi
+
+      - name: Verify signed candidate source
+        if: github.job == 'membership-candidate'
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != SecPal/android || "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+                "$GITHUB_REF" != refs/heads/issue/* || ! "$CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ||
+                "$CANDIDATE_SHA" != "$GITHUB_SHA" || "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "::error::Manual qualification requires the exact Android issue branch and candidate SHA."
+            exit 1
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$CANDIDATE_SHA" --jq .commit.verification.verified)" = true
 
       - &frontend-revision
         name: Read pinned frontend revision
@@ -313,6 +335,9 @@ jobs:
           } 3>/dev/null
           restart_app() {
             adb_command shell am force-stop app.secpal
+            if (($#)); then
+              bash ./scripts/android-smoke-fixture.bash adoption-fault clear "$1"
+            fi
             adb_command shell am start -W -n app.secpal/.MainActivity
             reconnect_webview
           }
@@ -344,6 +369,37 @@ jobs:
           [[ "$foreground_pid" == "$lifecycle_pid" ]]
           reconnect_webview
           run_action lifecycle
+
+          bash ./scripts/android-smoke-fixture.bash assert-credential initial
+          run_action membership-first
+          bash ./scripts/android-smoke-fixture.bash assert-credential replaced
+
+          interrupt_adoption() {
+            local phase="$1" target="$2" restored="$3" credential="$4"
+            bash ./scripts/android-smoke-fixture.bash adoption-fault arm "$phase"
+            run_action "membership-interrupt-$target"
+            bash ./scripts/android-smoke-fixture.bash adoption-fault await "$phase"
+            mark_step "membership-interrupt-$phase-force-stop"
+            restart_app "$phase"
+            run_action "$restored"
+            bash ./scripts/android-smoke-fixture.bash assert-tokens 1
+            bash ./scripts/android-smoke-fixture.bash assert-credential "$credential"
+            bash ./scripts/android-smoke-fixture.bash assert-adoptions-settled
+          }
+
+          interrupt_adoption prepare second membership-restart-first unchanged
+          interrupt_adoption before-confirm second membership-restart replaced
+          interrupt_adoption confirm first membership-restart-first replaced
+
+          run_action membership-switch
+          bash ./scripts/android-smoke-fixture.bash assert-credential replaced
+          run_action membership-denied
+          bash ./scripts/android-smoke-fixture.bash assert-credential unchanged
+
+          mark_step membership-persistence-restart
+          restart_app
+          run_action membership-restart
+          bash ./scripts/android-smoke-fixture.bash assert-credential unchanged
 
           run_action logout
           bash ./scripts/android-smoke-fixture.bash assert-tokens 0
@@ -410,6 +466,16 @@ jobs:
       - name: Cleanup API smoke fixture
         if: always()
         run: bash ./scripts/android-smoke-fixture.bash cleanup
+
+  membership-candidate:
+    name: Android membership candidate (API 35)
+    if: >-
+      github.repository == 'SecPal/android' && github.event_name == 'workflow_dispatch' &&
+      startsWith(github.ref, 'refs/heads/issue/') && inputs.candidate_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: *smoke-env
+    steps: *authenticated-journey
 
   pull-request:
     name: Android credential-free smoke (API 35)

@@ -41,11 +41,34 @@ type SmokeWorkflow = {
     workflow_dispatch: Record<string, unknown>;
   };
   concurrency: Record<string, unknown>;
-  jobs: { smoke: SmokeJob; "pull-request"?: SmokeJob };
+  jobs: {
+    smoke: SmokeJob;
+    "membership-candidate"?: SmokeJob;
+    "pull-request"?: SmokeJob;
+  };
 };
 const workflow = parse(workflowSource) as SmokeWorkflow;
 
 describe("Android smoke workflow", () => {
+  it("reuses the authenticated fixture for explicitly dispatched signed candidates outside the protected environment", () => {
+    const candidate = workflow.jobs["membership-candidate"];
+    expect(candidate?.environment).toBeUndefined();
+    expect(candidate?.if).toContain("github.event_name == 'workflow_dispatch'");
+    expect(candidate?.if).toContain(
+      "startsWith(github.ref, 'refs/heads/issue/')"
+    );
+    expect(candidate?.if).toContain("inputs.candidate_sha == github.sha");
+    expect(candidate?.steps).toBe(workflow.jobs.smoke.steps);
+    expect(JSON.stringify(candidate)).not.toMatch(
+      /secrets\.|android-smoke-main/
+    );
+    const provenance = candidate?.steps.find(
+      (step) => step.name === "Verify signed candidate source"
+    );
+    expect(provenance?.if).toBe("github.job == 'membership-candidate'");
+    expect(provenance?.run).toContain(".commit.verification.verified");
+  });
+
   it("uses an isolated credential-free runner for every applicable pull request", () => {
     const pullRequest = workflow.jobs["pull-request"];
     expect(pullRequest?.if).toBe("github.event_name == 'pull_request'");
@@ -344,7 +367,7 @@ describe("Android smoke workflow", () => {
     expect(journey?.run).not.toContain("$GITHUB_ENV");
   });
 
-  it("executes the complete persistence, lifecycle, logout, and instance-switch journey", () => {
+  it("executes the complete membership, persistence, lifecycle, logout, and instance-switch journey", () => {
     const expectedActions = [
       "run_action network-ready",
       "run_action initial",
@@ -353,6 +376,12 @@ describe("Android smoke workflow", () => {
       "run_action login",
       "run_action protected-profile",
       "run_action lifecycle",
+      "run_action membership-first",
+      'run_action "membership-interrupt-$target"',
+      'run_action "$restored"',
+      "run_action membership-switch",
+      "run_action membership-denied",
+      "run_action membership-restart",
       "run_action logout",
       "run_action logout-persisted",
       "run_action switch-instance",
@@ -369,9 +398,29 @@ describe("Android smoke workflow", () => {
       .filter((line) => line.startsWith("run_action "));
 
     expect(actualActions).toEqual(expectedActions);
+    expect(journey?.match(/assert-credential \w+/g)).toEqual([
+      "assert-credential initial",
+      "assert-credential replaced",
+      "assert-credential replaced",
+      "assert-credential unchanged",
+      "assert-credential unchanged",
+    ]);
     expect(
       workflowSource.match(/shell am force-stop app\.secpal/g)
     ).toHaveLength(1);
+    expect(
+      journey
+        ?.match(/^\s*interrupt_adoption \S+ \S+ \S+ \S+$/gm)
+        ?.map((line) => line.trim())
+    ).toEqual([
+      "interrupt_adoption prepare second membership-restart-first unchanged",
+      "interrupt_adoption before-confirm second membership-restart replaced",
+      "interrupt_adoption confirm first membership-restart-first replaced",
+    ]);
+    expect(journey).toMatch(/adoption-fault await "\$phase"\n\s+mark_step/);
+    expect(journey).toMatch(
+      /restart_app "\$phase"\n\s+run_action "\$restored"/
+    );
     expect(workflowSource).toContain("shell input keyevent KEYCODE_HOME");
   });
 

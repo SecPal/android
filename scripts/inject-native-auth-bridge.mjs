@@ -1656,6 +1656,25 @@ export function buildNativeAuthBridgeBootstrapScript(apiBaseUrl) {
   restorePersistedBootstrap();
   installNativeAuthLifecycleListener();
 
+  const readMembershipBoundState = async (read) => {
+    await ensureRuntimeConfigured();
+    const generation = authState.nativeFetchGeneration;
+    const bootstrapEpoch = runtimeState.bootstrapEpoch;
+    if (nativeFetchSessionTransitions > 0) {
+      throw createNativeAuthLifecycleError("SESSION_INVALIDATED");
+    }
+
+    const result = await read(getPlugin());
+    if (
+      generation !== authState.nativeFetchGeneration ||
+      bootstrapEpoch !== runtimeState.bootstrapEpoch ||
+      nativeFetchSessionTransitions > 0
+    ) {
+      throw createNativeAuthLifecycleError("SESSION_INVALIDATED");
+    }
+    return result;
+  };
+
   const bridge = {
     async login(credentials) {
       await ensureRuntimeConfigured();
@@ -1699,6 +1718,39 @@ export function buildNativeAuthBridgeBootstrapScript(apiBaseUrl) {
           setAuthActive(false);
         }
         throw error;
+      }
+    },
+    getMembershipContext() {
+      return readMembershipBoundState((plugin) => plugin.getMembershipContext());
+    },
+    getMembershipUiAuthorization() {
+      return readMembershipBoundState((plugin) => plugin.getMembershipUiAuthorization());
+    },
+    getMembershipResourceUiAuthorization(resourceKind, resourceId) {
+      return readMembershipBoundState((plugin) =>
+        plugin.getMembershipResourceUiAuthorization({ resourceKind, resourceId })
+      );
+    },
+    async selectMembership(membershipId) {
+      await ensureRuntimeConfigured();
+      if (nativeFetchSessionTransitions > 0) {
+        throw createNativeAuthBusyError();
+      }
+      const bootstrapEpoch = runtimeState.bootstrapEpoch;
+      beginNativeFetchSessionTransition();
+      const generation = authState.nativeFetchGeneration;
+      try {
+        const result = await getPlugin().selectMembership({ membershipId });
+        if (
+          generation !== authState.nativeFetchGeneration ||
+          bootstrapEpoch !== runtimeState.bootstrapEpoch
+        ) {
+          throw createNativeAuthLifecycleError("SESSION_INVALIDATED");
+        }
+        setAuthActive(true);
+        return result;
+      } finally {
+        endNativeFetchSessionTransition();
       }
     },
     async isNetworkAvailable() {

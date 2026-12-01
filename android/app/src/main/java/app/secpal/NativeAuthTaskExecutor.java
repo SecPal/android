@@ -305,13 +305,21 @@ class NativeAuthTaskExecutor {
     }
 
     boolean deferSessionTransitionCompletion(String requestId, Runnable completion) {
+        return deferSessionTransitionCallback(requestId, completion, false);
+    }
+
+    boolean deferSessionTransitionCleanup(String requestId, Runnable cleanup) {
+        return deferSessionTransitionCallback(requestId, cleanup, true);
+    }
+
+    private boolean deferSessionTransitionCallback(String requestId, Runnable callback, boolean cleanup) {
         synchronized (generationLock) {
             ManagedTask task = authenticatedTasks.get(requestId);
             if (task == null || task.isCancelled() || !task.sessionTransition
                 || task.submittedGeneration != generation.get()) {
                 return false;
             }
-            return task.deferTransitionCompletion(completion);
+            return (cleanup ? task.transitionCleanup : task.transitionCompletion).compareAndSet(null, callback);
         }
     }
 
@@ -431,22 +439,28 @@ class NativeAuthTaskExecutor {
     }
 
     void runRejectedSessionTransition(String initiatingRequestId, Runnable transition) {
+        boolean opensTransition;
         synchronized (generationLock) {
             ManagedTask initiating = authenticatedTasks.get(initiatingRequestId);
             if (initiating == null || initiating.isCancelled()
                 || initiating.runner != Thread.currentThread()
                 || initiating.submittedGeneration != generation.get()
-                || sessionTransitions.get() > 0) {
+                || (sessionTransitions.get() > 0 && !initiating.sessionTransition)) {
                 return;
             }
-            sessionTransitions.incrementAndGet();
-            evictQueuedOrdinaryTasksLocked("SESSION_INVALIDATED");
-            invalidateAuthenticatedLocked("SESSION_INVALIDATED", initiating);
+            opensTransition = !initiating.sessionTransition;
+            if (opensTransition) {
+                sessionTransitions.incrementAndGet();
+                evictQueuedOrdinaryTasksLocked("SESSION_INVALIDATED");
+                invalidateAuthenticatedLocked("SESSION_INVALIDATED", initiating);
+            }
         }
         try {
             transition.run();
         } finally {
-            endSessionTransition();
+            if (opensTransition) {
+                endSessionTransition();
+            }
         }
     }
 
@@ -755,6 +769,7 @@ class NativeAuthTaskExecutor {
         private final AtomicBoolean reservationReleased = new AtomicBoolean();
         private final AtomicBoolean finished = new AtomicBoolean();
         private final AtomicReference<Runnable> transitionCompletion = new AtomicReference<>();
+        private final AtomicReference<Runnable> transitionCleanup = new AtomicReference<>();
         private volatile Thread runner;
         private volatile ScheduledFuture<?> deadline;
 
@@ -821,10 +836,6 @@ class NativeAuthTaskExecutor {
             }
         }
 
-        boolean deferTransitionCompletion(Runnable completion) {
-            return transitionCompletion.compareAndSet(null, completion);
-        }
-
         void armDeadline() {
             deadline = lifetimeScheduler.schedule(
                 () -> cancel("REQUEST_TIMEOUT"),
@@ -882,17 +893,17 @@ class NativeAuthTaskExecutor {
                 endSessionTransition();
             }
             if (!isCancelled() && runTransitionCompletion) {
-                notifyTransitionCompletion();
+                runTransitionCallback(transitionCompletion.getAndSet(null));
             }
+            runTransitionCallback(transitionCleanup.getAndSet(null));
         }
 
-        private void notifyTransitionCompletion() {
-            Runnable completion = transitionCompletion.getAndSet(null);
-            if (completion == null) {
+        private void runTransitionCallback(Runnable callback) {
+            if (callback == null) {
                 return;
             }
             try {
-                completion.run();
+                callback.run();
             } catch (RuntimeException ignored) {
                 // The executor must remain available if callback settlement fails.
             }

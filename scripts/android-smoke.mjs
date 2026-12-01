@@ -5,7 +5,7 @@
  */
 
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -275,6 +275,85 @@ export async function probeRuntimeReadiness(globalLike, runtimeUrl) {
   } finally {
     globalLike.clearTimeout(timeoutId);
   }
+}
+
+export async function verifyMembershipScope(globalLike, expected) {
+  const bridge = globalLike.SecPalNativeAuthBridge;
+  const context = await bridge.getMembershipContext();
+  const selected = context.memberships.filter(({ selected }) => selected);
+  if (
+    selected.length !== 1 ||
+    selected[0].status !== "active" ||
+    selected[0].membership_id !== expected.membership ||
+    context.memberships.filter(({ status }) => status === "active").length !== 2
+  ) {
+    throw new Error("The native credential has the wrong active membership.");
+  }
+  const { authorization } = await bridge.getMembershipUiAuthorization();
+  if (
+    authorization?.context?.membership_id !== expected.membership ||
+    authorization.collections?.customers !== "scoped"
+  ) {
+    throw new Error(
+      "Customer coverage is not scoped to the current membership."
+    );
+  }
+  const list = await bridge.request({ method: "GET", path: "/v1/customers" });
+  const data =
+    list.status === 200
+      ? JSON.parse(globalLike.atob(list.bodyBase64)).data
+      : null;
+  if (
+    !Array.isArray(data) ||
+    data.length !== 1 ||
+    data[0].id !== expected.customer
+  ) {
+    throw new Error(
+      "Customer collection exceeded the selected membership scope."
+    );
+  }
+  for (const id of expected.deniedCustomers) {
+    const hidden = await bridge.request({
+      method: "GET",
+      path: `/v1/customers/${id}`,
+    });
+    const projection = await bridge.getMembershipResourceUiAuthorization(
+      "customer",
+      id
+    );
+    if (
+      ![403, 404].includes(hidden.status) ||
+      projection.authorization !== null
+    ) {
+      throw new Error(
+        "The selected membership disclosed an inaccessible Customer."
+      );
+    }
+  }
+}
+
+export async function verifyPlannedMembershipDenial(globalLike, membershipId) {
+  const bridge = globalLike.SecPalNativeAuthBridge;
+  const context = await bridge.getMembershipContext();
+  if (
+    !context.memberships.some(
+      ({ membership_id, status, selected }) =>
+        membership_id === membershipId && status === "planned" && !selected
+    )
+  ) {
+    throw new Error("The planned fixture membership is missing or selected.");
+  }
+  try {
+    await bridge.selectMembership(membershipId);
+  } catch (error) {
+    if (error?.code === "HTTP_409") {
+      return;
+    }
+    throw new Error("The planned membership was not denied by the API.", {
+      cause: error,
+    });
+  }
+  throw new Error("The native bridge accepted a planned membership.");
 }
 
 export async function readNativeUserEmail(globalLike) {
@@ -683,6 +762,71 @@ async function runAction(action, options) {
   let state;
 
   switch (action) {
+    case "membership-first":
+    case "membership-switch":
+    case "membership-denied":
+    case "membership-interrupt-first":
+    case "membership-interrupt-second":
+    case "membership-restart-first":
+    case "membership-restart": {
+      const fixture = JSON.parse(
+        readFileSync(
+          `${readRequiredEnv("SECPAL_SMOKE_STATE")}/memberships.json`,
+          "utf8"
+        )
+      );
+      const firstMembership = [
+        "membership-first",
+        "membership-interrupt-first",
+        "membership-restart-first",
+      ].includes(action);
+      const expected = firstMembership ? fixture.first : fixture.second;
+      const markMembershipStage = (stage) => {
+        if (process.env.SMOKE_STEP_FILE) {
+          writeFileSync(process.env.SMOKE_STEP_FILE, `${action}-${stage}\n`);
+        }
+      };
+      if (action.startsWith("membership-interrupt-")) {
+        await evaluateInWebView(
+          `(() => {
+            const bridge = globalThis.SecPalNativeAuthBridge;
+            if (!bridge) throw new Error("Missing native membership bridge.");
+            void bridge.selectMembership(${JSON.stringify(expected.membership)}).catch(() => {});
+            return true;
+          })()`,
+          options
+        );
+        return {};
+      }
+      if (action.startsWith("membership-restart")) {
+        markMembershipStage("await-restored-application");
+        await waitForState(
+          "restored runtime and native session",
+          (value) =>
+            value.runtimeConfigured === true && value.nativeAuthActive === true,
+          options
+        );
+      }
+      markMembershipStage("check-active-membership");
+      if (action === "membership-denied") {
+        await evaluateInWebView(
+          `(${verifyPlannedMembershipDenial.toString()})(globalThis, ${JSON.stringify(fixture.planned)})`,
+          options
+        );
+      }
+      if (action === "membership-first" || action === "membership-switch") {
+        await evaluateInWebView(
+          `globalThis.SecPalNativeAuthBridge.selectMembership(${JSON.stringify(expected.membership)}).then(() => null)`,
+          options
+        );
+      }
+      markMembershipStage("check-resource-scope");
+      await evaluateInWebView(
+        `(${verifyMembershipScope.toString()})(globalThis, ${JSON.stringify(expected)}).then(() => null)`,
+        options
+      );
+      return {};
+    }
     case "network-ready":
       return waitFor(
         "WebView runtime readiness",
