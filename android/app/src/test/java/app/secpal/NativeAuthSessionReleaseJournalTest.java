@@ -12,6 +12,8 @@ import static org.junit.Assert.fail;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -73,6 +75,35 @@ public class NativeAuthSessionReleaseJournalTest {
         } catch (TokenStorageException expected) {
             assertEquals("Malformed deferred session release", expected.getMessage());
         }
+    }
+
+    @Test
+    public void deferredLogoutUsesOriginalAuthorityAndRetainsOnlyRetryableReleases() throws Exception {
+        SharedPreferences preferences = preferences();
+        var journal = new NativeAuthSessionReleaseJournal(preferences, new MemoryCipher());
+        String otherOrigin = "https://tenant-b.secpal.dev";
+        SharedPreferences.Editor retiring = preferences.edit();
+        journal.append(retiring, ORIGIN, "synthetic-expired-authority");
+        journal.append(retiring, otherOrigin, "synthetic-retry-authority");
+        journal.append(retiring, otherOrigin, "synthetic-current-authority");
+        assertTrue(retiring.commit());
+        List<String> sent = new ArrayList<>();
+        var releases = new NativeAuthDeferredSessionRelease(journal, (origin, authority, cancellation) -> {
+            sent.add(origin + "/" + authority);
+            if (authority.equals("synthetic-expired-authority")) {
+                throw new NativeAuthHttpException("Already rejected", 401);
+            }
+            throw new IOException("Retry");
+        });
+
+        releases.drain("synthetic-current-authority", new NativeAuthHttpClient.CancellationSignal());
+
+        assertEquals(2, sent.size());
+        assertTrue(sent.contains(ORIGIN + "/synthetic-expired-authority"));
+        assertTrue(sent.contains(otherOrigin + "/synthetic-retry-authority"));
+        assertEquals(2, journal.pending().size());
+        assertFalse(journal.pending().stream()
+            .anyMatch(event -> event.authority.equals("synthetic-expired-authority")));
     }
 
     private static SharedPreferences preferences() {

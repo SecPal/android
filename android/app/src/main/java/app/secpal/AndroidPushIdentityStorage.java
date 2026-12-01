@@ -370,6 +370,10 @@ final class AndroidPushIdentityStorage {
         return localRebindOwner != null;
     }
 
+    NativeAuthSessionReleaseJournal sessionReleaseJournal() {
+        return authReleases;
+    }
+
     void holdLocalRebind(Object owner) {
         localRebindOwner = owner;
     }
