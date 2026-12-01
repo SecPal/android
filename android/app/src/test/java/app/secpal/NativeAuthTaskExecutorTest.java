@@ -82,6 +82,66 @@ public class NativeAuthTaskExecutorTest {
     }
 
     @Test
+    public void rejectingRequestDoesNotInterruptItsOwnSessionCleanup()
+        throws InterruptedException {
+        NativeAuthTaskExecutor taskExecutor = new NativeAuthTaskExecutor();
+        CountDownLatch requestStarted = new CountDownLatch(1);
+        CountDownLatch receiveRejection = new CountDownLatch(1);
+        CountDownLatch cleanupFinished = new CountDownLatch(1);
+        AtomicReference<Boolean> cleanupWasInterrupted = new AtomicReference<>();
+        AtomicInteger initiatingCancellations = new AtomicInteger();
+        AtomicInteger competingCancellations = new AtomicInteger();
+        AtomicInteger competingRuns = new AtomicInteger();
+        try {
+            assertEquals(
+                NativeAuthTaskExecutor.SubmitResult.ACCEPTED,
+                taskExecutor.submitAuthenticated(
+                    "rejected-request",
+                    0,
+                    () -> {
+                        requestStarted.countDown();
+                        try {
+                            if (!receiveRejection.await(2, TimeUnit.SECONDS)) {
+                                return;
+                            }
+                            taskExecutor.runRejectedSessionTransition(
+                                "rejected-request",
+                                () -> cleanupWasInterrupted.set(
+                                    Thread.currentThread().isInterrupted()
+                                )
+                            );
+                        } catch (InterruptedException exception) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            cleanupFinished.countDown();
+                        }
+                    },
+                    reason -> initiatingCancellations.incrementAndGet()
+                )
+            );
+            assertTrue(requestStarted.await(2, TimeUnit.SECONDS));
+            assertEquals(
+                NativeAuthTaskExecutor.SubmitResult.ACCEPTED,
+                taskExecutor.submitAuthenticated(
+                    "competing-request",
+                    0,
+                    competingRuns::incrementAndGet,
+                    reason -> competingCancellations.incrementAndGet()
+                )
+            );
+            receiveRejection.countDown();
+            assertTrue(cleanupFinished.await(2, TimeUnit.SECONDS));
+            assertEquals(Boolean.FALSE, cleanupWasInterrupted.get());
+            assertEquals(0, initiatingCancellations.get());
+            assertEquals(1, competingCancellations.get());
+            assertEquals(0, competingRuns.get());
+        } finally {
+            receiveRejection.countDown();
+            taskExecutor.shutdownNow();
+        }
+    }
+
+    @Test
     public void sessionTransitionDoesNotWaitForRunningOrdinaryWork()
         throws InterruptedException {
         NativeAuthTaskExecutor taskExecutor = new NativeAuthTaskExecutor();

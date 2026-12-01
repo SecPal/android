@@ -44,6 +44,13 @@ final class AndroidPushRuntimeMetadata {
         return metadataRevision;
     }
 
+    boolean sameRegistrationConfiguration(AndroidPushRuntimeMetadata other) {
+        return other != null && metadataRevision == other.metadataRevision
+            && provider.equals(other.provider) && apiKey.equals(other.apiKey)
+            && projectId.equals(other.projectId) && applicationId.equals(other.applicationId)
+            && senderId.equals(other.senderId);
+    }
+
     String apiKey() {
         return apiKey;
     }

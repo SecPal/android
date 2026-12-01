@@ -1500,6 +1500,11 @@ export function buildNativeAuthBridgeBootstrapScript(apiBaseUrl) {
         if (!payload || typeof payload !== "object") {
           return;
         }
+        if (payload.sessionInvalidated === true) {
+          setAuthActive(false);
+          globalThis.dispatchEvent?.(new Event(nativeAuthLogoutEventName));
+          return;
+        }
         if (payload.foreground === false) {
           nativeFetchBackgrounded = true;
           invalidateScheduledNativeFetches("APP_BACKGROUNDED");

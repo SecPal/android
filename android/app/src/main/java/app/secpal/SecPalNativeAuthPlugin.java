@@ -13,6 +13,7 @@ import android.content.SharedPreferences;
 import android.os.Build;
 
 import com.getcapacitor.JSObject;
+import com.getcapacitor.Logger;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -44,6 +45,7 @@ public class SecPalNativeAuthPlugin extends Plugin {
     private static final String ANDROID_PUSH_TOKEN_ERROR_EVENT = "androidPushTokenError";
     private static final String NATIVE_AUTH_LIFECYCLE_CHANGED_EVENT =
         "nativeAuthLifecycleChanged";
+    private static final String DEFERRED_SESSION_RELEASE_REQUEST = "deferred-session-release";
     private static final String VAULT_ROOT_KEY_BRIDGE_UNSUPPORTED_MESSAGE =
         "Android offline vault root keys cannot be bridged into WebView JavaScript";
     private static final String VAULT_ROOT_KEY_BRIDGE_UNSUPPORTED_CODE =
@@ -61,12 +63,22 @@ public class SecPalNativeAuthPlugin extends Plugin {
             throws IOException, JSONException, NativeAuthHttpException;
     }
 
+    @FunctionalInterface
+    interface PushRegistrationRetirement {
+        boolean retire() throws TokenStorageException;
+    }
+
     private TokenStorage tokenStorage;
     private KeystoreVaultRootKeyWrapper vaultRootKeyWrapper;
     private NativeAuthHttpClient httpClient;
     private NetworkState networkState;
     private NativePasskeyAuthenticator passkeyAuthenticator;
     private AndroidPushRuntimeManager androidPushRuntimeManager;
+    private AndroidPushIdentityStorage androidPushIdentityStorage;
+    private AndroidPushRebindCoordinator androidPushRebindCoordinator;
+    private AndroidPushRegistrationCoordinator androidPushRegistrationCoordinator;
+    private NativeAuthInvalidationCoordinator invalidationCoordinator;
+    private NativeAuthDeferredSessionRelease deferredSessionRelease;
     private final NativeAuthTaskExecutor taskExecutor = new NativeAuthTaskExecutor();
     private final AtomicBoolean runtimeMutationConfirmationPending = new AtomicBoolean(false);
     private volatile boolean destroyed = false;
@@ -76,9 +88,46 @@ public class SecPalNativeAuthPlugin extends Plugin {
     public void load() {
         super.load();
         tokenStorage = new KeystoreTokenStorage(getContext());
+        httpClient = new NativeAuthHttpClient();
+        androidPushIdentityStorage = new AndroidPushIdentityStorage(getContext());
+        androidPushRegistrationCoordinator = new AndroidPushRegistrationCoordinator(
+            androidPushIdentityStorage,
+            new AndroidPushRegistrationCoordinator.NativeTransport(httpClient),
+            new AndroidPushRegistrationCoordinator.ClientMetadata(
+                getContext().getString(R.string.app_name),
+                BuildConfig.APPLICATION_ID, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE,
+                Build.MANUFACTURER, Build.MODEL, Build.VERSION.RELEASE, Build.VERSION.SDK_INT,
+                "v1", 4
+            ),
+            status -> {}
+        );
         androidPushRuntimeManager = new AndroidPushRuntimeManager(
             getContext(),
             createAndroidPushMessagingListener()
+        );
+        androidPushRebindCoordinator = new AndroidPushRebindCoordinator(
+            androidPushIdentityStorage,
+            new AndroidPushRevocationCoordinator(
+                androidPushIdentityStorage, new AndroidPushRevocationCoordinator.NativeTransport(httpClient),
+                status -> {}
+            ),
+            status -> {}
+        );
+        deferredSessionRelease = new NativeAuthDeferredSessionRelease(
+            androidPushIdentityStorage.sessionReleaseJournal(),
+            androidPushRebindCoordinator::completeSessionRelease,
+            httpClient::logout
+        );
+        invalidationCoordinator = new NativeAuthInvalidationCoordinator(
+            tokenStorage,
+            this::requestDeferredRelease,
+            (origin, authority, cancellation) -> {
+                androidPushRebindCoordinator.logout(
+                    new AndroidPushRebindCoordinator.Credential(origin, authority), cancellation
+                );
+                androidPushIdentityStorage.invalidateCurrentIdentityForTokenRotation();
+            },
+            androidPushRuntimeManager::deleteToken
         );
         JSObject persistedRuntimeBootstrap = getPersistedRuntimeBootstrap();
         if (persistedRuntimeBootstrap == null) {
@@ -98,9 +147,9 @@ public class SecPalNativeAuthPlugin extends Plugin {
                 : null
         );
         vaultRootKeyWrapper = new KeystoreVaultRootKeyWrapper();
-        httpClient = new NativeAuthHttpClient();
         networkState = new NetworkState();
         passkeyAuthenticator = new NativePasskeyAuthenticator();
+        retryDeferredSessionRelease();
     }
 
     @Override
@@ -126,6 +175,29 @@ public class SecPalNativeAuthPlugin extends Plugin {
             taskExecutor,
             (event, payload) -> notifyListeners(event, payload, true)
         );
+        retryDeferredSessionRelease();
+    }
+
+    private void retryDeferredSessionRelease() {
+        NativeAuthHttpClient.CancellationSignal cancellation = new NativeAuthHttpClient.CancellationSignal();
+        taskExecutor.submitAuthenticated(DEFERRED_SESSION_RELEASE_REQUEST, 0, () -> {
+            try {
+                androidPushRebindCoordinator.cleanup(cancellation);
+                String authority = tokenStorage.getToken();
+                if (deferredSessionRelease.releases(apiBaseUrl, authority)) {
+                    // A restart may have occurred after push cleanup was committed
+                    // and before the matching active credential was removed.
+                    invalidateAuthenticationRequest(DEFERRED_SESSION_RELEASE_REQUEST, cancellation, () -> {});
+                    authority = tokenStorage.getToken();
+                }
+                deferredSessionRelease.drain(apiBaseUrl, authority, cancellation);
+                if (authority != null && !cancellation.isCancelled()) {
+                    refreshPushToken();
+                }
+            } catch (TokenStorageException exception) {
+                // Unreadable state cannot authorize a logout or removal from the journal.
+            }
+        }, reason -> cancellation.cancel());
     }
 
     @PluginMethod
@@ -153,13 +225,15 @@ public class SecPalNativeAuthPlugin extends Plugin {
                 payload.put("user", response.getUser());
                 if (!taskExecutor.completeCredentialReplacement(
                     loginGeneration,
-                    () -> tokenStorage.saveToken(response.getToken()),
+                    () -> replaceNativeCredential(loginApiBaseUrl, response.getToken()),
                     () -> call.resolve(payload)
                 )) {
                     call.reject(
                         cancellationMessage("SESSION_INVALIDATED"),
                         "SESSION_INVALIDATED"
                     );
+                } else {
+                    retryDeferredSessionRelease();
                 }
             } catch (IOException | JSONException | NativeAuthHttpException | NetworkUnavailableException exception) {
                 rejectSessionBoundCall(call, loginGeneration, exception);
@@ -227,13 +301,15 @@ public class SecPalNativeAuthPlugin extends Plugin {
                 payload.put("user", response.getUser());
                 if (!taskExecutor.completeSessionCredentialReplacement(
                     loginGeneration,
-                    () -> tokenStorage.saveToken(response.getToken()),
+                    () -> replaceNativeCredential(loginApiBaseUrl, response.getToken()),
                     () -> call.resolve(payload)
                 )) {
                     call.reject(
                         cancellationMessage("SESSION_INVALIDATED"),
                         "SESSION_INVALIDATED"
                     );
+                } else {
+                    retryDeferredSessionRelease();
                 }
             } catch (
                 IOException
@@ -317,7 +393,8 @@ public class SecPalNativeAuthPlugin extends Plugin {
             0,
             () -> {
                 try {
-                    String token = tokenStorage.getToken();
+                    String origin = apiBaseUrl;
+                    String token = readActiveAuthority(origin);
                     if (token == null || token.trim().isEmpty()) {
                         taskExecutor.completeAuthenticated(requestId, () -> {
                             settleOnce(
@@ -332,17 +409,17 @@ public class SecPalNativeAuthPlugin extends Plugin {
                     }
 
                     requireNetworkConnection();
-                    JSObject response = httpClient.getCurrentUser(apiBaseUrl, token, cancellation);
+                    JSObject response = httpClient.getCurrentUser(origin, token, cancellation);
                     taskExecutor.completeAuthenticated(requestId, () -> {
                         settleOnce(settled, () -> call.resolve(response));
                     });
                 } catch (IOException | JSONException | NativeAuthHttpException | NetworkUnavailableException exception) {
-                    taskExecutor.completeAuthenticated(requestId, () -> {
-                        settleOnce(settled, () -> {
-                            maybeClearToken(exception);
-                            rejectCall(call, exception);
-                        });
-                    });
+                    completeAuthenticationRequest(
+                        requestId,
+                        isAuthenticationRejection(exception),
+                        cancellation,
+                        () -> settleOnce(settled, () -> rejectCall(call, exception))
+                    );
                 } catch (TokenStorageException exception) {
                     taskExecutor.completeAuthenticated(requestId, () -> {
                         settleOnce(
@@ -511,9 +588,20 @@ public class SecPalNativeAuthPlugin extends Plugin {
                         : AndroidPushRuntimeMetadata.fromBootstrap(
                             previousBootstrap.optJSONObject("androidPush")
                         );
+                    AndroidPushRuntimeMetadata nextPushRuntime = AndroidPushRuntimeMetadata.fromBootstrap(
+                        bootstrap.optJSONObject("androidPush")
+                    );
+                    boolean originChanged = !Objects.equals(apiBaseUrl, nextApiBaseUrl);
 
                     AtomicBoolean replacementSucceeded = new AtomicBoolean(false);
                     if (!taskExecutor.completeAuthenticatedMutation(requestId, () -> {
+                        if (originChanged
+                            || (previousPushRuntime != null
+                                && !previousPushRuntime.sameRegistrationConfiguration(nextPushRuntime))) {
+                            androidPushIdentityStorage.retireRegistrationForSession(
+                                apiBaseUrl, tokenStorage.getToken(), false
+                            );
+                        }
                         replacementSucceeded.set(replaceRuntimeBootstrapStateWithRollback(
                             apiBaseUrl,
                             nextApiBaseUrl,
@@ -524,12 +612,13 @@ public class SecPalNativeAuthPlugin extends Plugin {
                                 previousRuntimeBootstrap,
                                 previousApiBaseUrl
                             ),
-                            () -> androidPushRuntimeManager.applyWithRollback(
-                                AndroidPushRuntimeMetadata.fromBootstrap(
-                                    bootstrap.optJSONObject("androidPush")
-                                ),
-                                previousPushRuntime
-                            )
+                            () -> {
+                                if (originChanged && previousPushRuntime != null
+                                    && previousPushRuntime.sameRegistrationConfiguration(nextPushRuntime)) {
+                                    androidPushRuntimeManager.deleteToken();
+                                }
+                                androidPushRuntimeManager.applyWithRollback(nextPushRuntime, previousPushRuntime);
+                            }
                         ));
                         if (replacementSucceeded.get()) {
                             apiBaseUrl = nextApiBaseUrl;
@@ -553,7 +642,10 @@ public class SecPalNativeAuthPlugin extends Plugin {
                     payload.put("bootstrap", bootstrap);
                     taskExecutor.deferSessionTransitionCompletion(
                         requestId,
-                        () -> settleOnce(settled, () -> call.resolve(payload))
+                        () -> {
+                            settleOnce(settled, () -> call.resolve(payload));
+                            retryDeferredSessionRelease();
+                        }
                     );
                 } catch (TokenStorageException exception) {
                     taskExecutor.deferSessionTransitionCompletion(requestId, () -> settleOnce(
@@ -654,6 +746,12 @@ public class SecPalNativeAuthPlugin extends Plugin {
                         );
                     AtomicBoolean clearSucceeded = new AtomicBoolean(false);
                     if (!taskExecutor.completeAuthenticatedMutation(requestId, () -> {
+                        if (!Objects.equals(confirmedApiOrigin, apiBaseUrl)) {
+                            return;
+                        }
+                        androidPushIdentityStorage.retireRegistrationForSession(
+                            confirmedApiOrigin, tokenForServerRevocation, false
+                        );
                         clearSucceeded.set(clearRuntimeBootstrapStateWithPushRollback(
                             getNativeAuthPreferences(),
                             tokenStorage,
@@ -678,18 +776,20 @@ public class SecPalNativeAuthPlugin extends Plugin {
                         ));
                         return;
                     }
-                    revokeNativeAuthenticationAfterRuntimeClear(
-                        tokenForServerRevocation,
-                        confirmedApiOrigin,
-                        (apiOrigin, token) -> httpClient.logout(
-                            apiOrigin,
-                            token,
-                            cancellation
-                        )
-                    );
+                    if (!androidPushIdentityStorage.retireRegistrationForSession(
+                        confirmedApiOrigin, tokenForServerRevocation, true
+                    )) {
+                        revokeNativeAuthenticationAfterRuntimeClear(
+                            tokenForServerRevocation, confirmedApiOrigin,
+                            (apiOrigin, token) -> httpClient.logout(apiOrigin, token, cancellation)
+                        );
+                    }
                     taskExecutor.deferSessionTransitionCompletion(
                         requestId,
-                        () -> settleOnce(settled, call::resolve)
+                        () -> {
+                            settleOnce(settled, call::resolve);
+                            retryDeferredSessionRelease();
+                        }
                     );
                 } catch (TokenStorageException exception) {
                     taskExecutor.deferSessionTransitionCompletion(requestId, () -> settleOnce(
@@ -777,23 +877,40 @@ public class SecPalNativeAuthPlugin extends Plugin {
                         return;
                     }
 
+                    AtomicBoolean deferredLogout = new AtomicBoolean(false);
                     if (!taskExecutor.completeAuthenticatedMutation(requestId, () -> {
-                        clearNativeCredentialForLogout(tokenStorage);
+                        boolean requested = requestDeferredRelease(apiBaseUrl, token);
+                        boolean pushRetained = retirePushAndClearNativeCredentialForLogout(
+                            tokenStorage,
+                            () -> androidPushIdentityStorage.retireRegistrationForSession(
+                                apiBaseUrl, token, true
+                            )
+                        );
+                        deferredLogout.set(requested || pushRetained);
                         localCredentialCleared.set(true);
                     })) {
                         return;
                     }
                     try {
-                        httpClient.logout(apiBaseUrl, token, cancellation);
-                    } catch (IOException | JSONException | NativeAuthHttpException exception) {
-                        if (cancellation.isCancelled()) {
-                            return;
+                        androidPushRuntimeManager.deleteToken();
+                    } catch (RuntimeException exception) {
+                        Logger.warn("Android push token deletion remains pending");
+                    }
+                    if (!deferredLogout.get()) {
+                        try {
+                            httpClient.logout(apiBaseUrl, token, cancellation);
+                        } catch (IOException | JSONException | NativeAuthHttpException exception) {
+                            if (cancellation.isCancelled()) {
+                                return;
+                            }
                         }
-                        // Server revocation is best effort after the local credential is gone.
                     }
                     taskExecutor.deferSessionTransitionCompletion(
                         requestId,
-                        () -> settleOnce(settled, call::resolve)
+                        () -> {
+                            settleOnce(settled, call::resolve);
+                            retryDeferredSessionRelease();
+                        }
                     );
                 } catch (TokenStorageException exception) {
                     taskExecutor.deferSessionTransitionCompletion(requestId, () -> settleOnce(
@@ -899,7 +1016,8 @@ public class SecPalNativeAuthPlugin extends Plugin {
             requestBodyBytes,
             () -> {
                 try {
-                    String token = tokenStorage.getToken();
+                    String origin = apiBaseUrl;
+                    String token = readActiveAuthority(origin);
                     if (token == null || token.trim().isEmpty()) {
                         taskExecutor.completeAuthenticated(requestId, () -> settleOnce(
                             settled,
@@ -913,29 +1031,27 @@ public class SecPalNativeAuthPlugin extends Plugin {
 
                     requireNetworkConnection();
                     JSObject response = httpClient.requestAuthorized(
-                        apiBaseUrl,
+                        origin,
                         token,
                         authorizedRequest,
                         bodyBase64,
                         cancellation
                     );
 
-                    taskExecutor.completeAuthenticated(requestId, () -> {
-                        settleOnce(settled, () -> {
-                            Integer statusCode = response.getInteger("status");
-                            if (statusCode != null && statusCode == 401) {
-                                maybeClearToken(new NativeAuthHttpException("Unauthenticated", 401));
-                            }
-                            call.resolve(response);
-                        });
-                    });
+                    Integer statusCode = response.getInteger("status");
+                    completeAuthenticationRequest(
+                        requestId,
+                        statusCode != null && statusCode == 401,
+                        cancellation,
+                        () -> settleOnce(settled, () -> call.resolve(response))
+                    );
                 } catch (IOException | NativeAuthHttpException | NetworkUnavailableException exception) {
-                    taskExecutor.completeAuthenticated(requestId, () -> {
-                        settleOnce(settled, () -> {
-                            maybeClearToken(exception);
-                            rejectCall(call, exception);
-                        });
-                    });
+                    completeAuthenticationRequest(
+                        requestId,
+                        isAuthenticationRejection(exception),
+                        cancellation,
+                        () -> settleOnce(settled, () -> rejectCall(call, exception))
+                    );
                 } catch (TokenStorageException exception) {
                     taskExecutor.completeAuthenticated(requestId, () -> {
                         settleOnce(
@@ -1321,17 +1437,23 @@ public class SecPalNativeAuthPlugin extends Plugin {
     private AndroidPushRuntimeManager.MessagingListener createAndroidPushMessagingListener() {
         return buildAndroidPushMessagingListener(
             () -> destroyed,
+            this::schedulePushRegistration,
             (event, payload) -> notifyListeners(event, payload, true)
         );
     }
 
     static AndroidPushRuntimeManager.MessagingListener buildAndroidPushMessagingListener(
         DestroyedCheck destroyedCheck,
+        Consumer<AndroidPushRuntimeManager.TokenReceipt> register,
         RetainedEventNotifier notifier
     ) {
         return new AndroidPushRuntimeManager.MessagingListener() {
             @Override
-            public void onTokenReceived(String appName, String token) {}
+            public void onTokenReceived(String appName, AndroidPushRuntimeManager.TokenReceipt receipt) {
+                if (!destroyedCheck.isDestroyed() && receipt.isCurrent()) {
+                    register.accept(receipt);
+                }
+            }
 
             @Override
             public void onTokenError(String appName, Exception exception) {
@@ -1344,6 +1466,83 @@ public class SecPalNativeAuthPlugin extends Plugin {
                 );
             }
         };
+    }
+
+    private void refreshPushToken() {
+        try {
+            androidPushRuntimeManager.refreshToken();
+        } catch (RuntimeException exception) {
+            Logger.warn("Android push token refresh remains pending");
+        }
+    }
+
+    private boolean requestDeferredRelease(String origin, String authority) {
+        try {
+            deferredSessionRelease.request(origin, authority);
+            return true;
+        } catch (TokenStorageException | RuntimeException exception) {
+            Logger.warn("Android session release could not be persisted");
+            return false;
+        }
+    }
+
+    private String readActiveAuthority(String origin) throws TokenStorageException {
+        String authority = tokenStorage.getToken();
+        return deferredSessionRelease.releases(origin, authority) ? null : authority;
+    }
+
+    private void replaceNativeCredential(String origin, String replacement) throws TokenStorageException {
+        String previous = tokenStorage.getToken();
+        if (!Objects.equals(previous, replacement)) {
+            androidPushIdentityStorage.retireRegistrationForSession(origin, previous, false);
+            if (previous != null) {
+                try {
+                    androidPushRuntimeManager.deleteToken();
+                } catch (RuntimeException exception) {
+                    throw new TokenStorageException("Previous Android push token deletion is pending", exception);
+                }
+            }
+        }
+        tokenStorage.saveToken(replacement);
+    }
+
+    private void schedulePushRegistration(AndroidPushRuntimeManager.TokenReceipt receipt) {
+        String origin = apiBaseUrl;
+        if (origin == null) {
+            return;
+        }
+        String requestId = "push-registration-" + UUID.randomUUID();
+        var cancellation = new NativeAuthHttpClient.CancellationSignal();
+        taskExecutor.submitAuthenticated(requestId, 0, () -> {
+            try {
+                JSObject bootstrap = getPersistedRuntimeBootstrap();
+                if (bootstrap == null || !origin.equals(apiBaseUrl)
+                    || !origin.equals(bootstrap.optString("apiOrigin"))) {
+                    return;
+                }
+                AndroidPushRuntimeMetadata metadata = AndroidPushRuntimeMetadata.fromBootstrap(
+                    bootstrap.optJSONObject("androidPush")
+                );
+                String authority = readActiveAuthority(origin);
+                if (metadata == null || authority == null || authority.isBlank()) {
+                    return;
+                }
+                AndroidPushRegistrationCoordinator.Outcome outcome = androidPushRegistrationCoordinator.receiveToken(
+                    origin, metadata.metadataRevision(), authority, receipt, cancellation
+                );
+                if (outcome.kind() == AndroidPushRegistrationCoordinator.Outcome.Kind.TOKEN_ROTATION_REQUIRED) {
+                    taskExecutor.completeAuthenticated(requestId, () -> {
+                        if (receipt.isCurrent()) {
+                            androidPushRuntimeManager.rotateToken();
+                        }
+                    });
+                } else if (outcome.kind() == AndroidPushRegistrationCoordinator.Outcome.Kind.AUTHENTICATION_REJECTED) {
+                    completeAuthenticationRequest(requestId, true, cancellation, () -> {});
+                }
+            } catch (TokenStorageException | RuntimeException exception) {
+                Logger.warn("Android push registration remains pending");
+            }
+        }, reason -> cancellation.cancel());
     }
 
     private static JSObject buildAndroidPushTokenErrorPayload(String appName, Exception exception) {
@@ -1832,8 +2031,18 @@ public class SecPalNativeAuthPlugin extends Plugin {
         }
     }
 
-    static void clearNativeCredentialForLogout(TokenStorage tokenStorage) {
-        tokenStorage.clearToken();
+    static boolean retirePushAndClearNativeCredentialForLogout(
+        TokenStorage tokenStorage,
+        PushRegistrationRetirement retirement
+    ) {
+        try {
+            return retirement.retire();
+        } catch (TokenStorageException exception) {
+            // Without a confirmed retained registration, attempt server logout directly.
+            return false;
+        } finally {
+            tokenStorage.clearToken();
+        }
     }
 
     static boolean restoreRuntimeBootstrapPersistenceSynchronously(
@@ -1998,14 +2207,39 @@ public class SecPalNativeAuthPlugin extends Plugin {
         return getContext().getSharedPreferences(NATIVE_AUTH_PREFERENCES_NAME, Context.MODE_PRIVATE);
     }
 
-    private void maybeClearToken(Exception exception) {
-        if (exception instanceof NativeAuthHttpException) {
-            NativeAuthHttpException httpException = (NativeAuthHttpException) exception;
+    private static boolean isAuthenticationRejection(Exception exception) {
+        return exception instanceof NativeAuthHttpException httpException
+            && httpException.getStatusCode() == 401;
+    }
 
-            if (httpException.getStatusCode() == 401) {
-                taskExecutor.invalidateAndRunSessionMutation(tokenStorage::clearToken);
-            }
+    private void completeAuthenticationRequest(
+        String requestId,
+        boolean authenticationRejected,
+        NativeAuthHttpClient.CancellationSignal cancellation,
+        Runnable completion
+    ) {
+        if (authenticationRejected) {
+            invalidateAuthenticationRequest(requestId, cancellation, completion);
+            retryDeferredSessionRelease();
+        } else {
+            taskExecutor.completeAuthenticated(requestId, completion);
         }
+    }
+
+    private void invalidateAuthenticationRequest(
+        String requestId,
+        NativeAuthHttpClient.CancellationSignal cancellation,
+        Runnable completion
+    ) {
+        taskExecutor.runRejectedSessionTransition(requestId, () -> {
+            if (!invalidationCoordinator.invalidateRejected(apiBaseUrl, cancellation)) {
+                Logger.warn("Android authenticated push teardown remains pending");
+            }
+            completion.run();
+            JSObject state = new JSObject();
+            state.put("sessionInvalidated", true);
+            notifyListeners(NATIVE_AUTH_LIFECYCLE_CHANGED_EVENT, state, true);
+        });
     }
 
     private void requireNetworkConnection() throws NetworkUnavailableException {

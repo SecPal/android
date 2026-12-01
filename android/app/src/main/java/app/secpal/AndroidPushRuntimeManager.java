@@ -20,13 +20,14 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 final class AndroidPushRuntimeManager {
     private static final String RUNTIME_APP_NAME = "secpal-runtime-push";
     private static final long TOKEN_DELETION_TIMEOUT_SECONDS = 15;
     private static final MessagingListener NO_OP_MESSAGING_LISTENER = new MessagingListener() {
         @Override
-        public void onTokenReceived(String appName, String token) {}
+        public void onTokenReceived(String appName, TokenReceipt receipt) {}
 
         @Override
         public void onTokenError(String appName, Exception exception) {}
@@ -49,9 +50,15 @@ final class AndroidPushRuntimeManager {
     }
 
     interface MessagingListener {
-        void onTokenReceived(String appName, String token);
+        void onTokenReceived(String appName, TokenReceipt receipt);
 
         void onTokenError(String appName, Exception exception);
+    }
+
+    record TokenReceipt(String token, boolean rotated, BooleanSupplier current) {
+        boolean isCurrent() {
+            return current.getAsBoolean();
+        }
     }
 
     interface FirebaseMessagingClient {
@@ -259,7 +266,9 @@ final class AndroidPushRuntimeManager {
                 @Override
                 public void onTokenReceived(String token) {
                     if (requestGeneration.get() == generation) {
-                        messagingListener.onTokenReceived(appName, token);
+                        messagingListener.onTokenReceived(appName, new TokenReceipt(
+                            token, rotateToken, () -> requestGeneration.get() == generation
+                        ));
                     }
                 }
 
