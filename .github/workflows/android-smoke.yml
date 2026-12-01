@@ -71,7 +71,12 @@ on:
       - "tests/webview-*.test.ts"
   schedule:
     - cron: "43 4 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Exact signed Android issue-branch revision for the isolated membership journey
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -98,7 +103,7 @@ jobs:
       SMOKE_STEP_FILE: ${{ github.workspace }}/android-smoke-step.txt
       SECPAL_SMOKE_API_SHA: b3694d9fbacf49dbafc71c959b74fed0243769f9
 
-    steps:
+    steps: &authenticated-journey
       - &checkout-android
         name: Checkout Android repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -107,6 +112,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify protected Android source
+        if: github.job == 'smoke'
         shell: bash
         run: |
           set -euo pipefail
@@ -119,6 +125,22 @@ jobs:
             echo "::error::Android smoke requires the exact protected main revision."
             exit 1
           fi
+
+      - name: Verify signed candidate source
+        if: github.job == 'membership-candidate'
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != SecPal/android || "$GITHUB_EVENT_NAME" != workflow_dispatch ||
+                "$GITHUB_REF" != refs/heads/issue/* || ! "$CANDIDATE_SHA" =~ ^[a-f0-9]{40}$ ||
+                "$CANDIDATE_SHA" != "$GITHUB_SHA" || "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "::error::Manual qualification requires the exact Android issue branch and candidate SHA."
+            exit 1
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$CANDIDATE_SHA" --jq .commit.verification.verified)" = true
 
       - &frontend-revision
         name: Read pinned frontend revision
@@ -423,6 +445,16 @@ jobs:
       - name: Cleanup API smoke fixture
         if: always()
         run: bash ./scripts/android-smoke-fixture.bash cleanup
+
+  membership-candidate:
+    name: Android membership candidate (API 35)
+    if: >-
+      github.repository == 'SecPal/android' && github.event_name == 'workflow_dispatch' &&
+      startsWith(github.ref, 'refs/heads/issue/') && inputs.candidate_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: *smoke-env
+    steps: *authenticated-journey
 
   pull-request:
     name: Android credential-free smoke (API 35)

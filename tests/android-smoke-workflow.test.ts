@@ -41,11 +41,34 @@ type SmokeWorkflow = {
     workflow_dispatch: Record<string, unknown>;
   };
   concurrency: Record<string, unknown>;
-  jobs: { smoke: SmokeJob; "pull-request"?: SmokeJob };
+  jobs: {
+    smoke: SmokeJob;
+    "membership-candidate"?: SmokeJob;
+    "pull-request"?: SmokeJob;
+  };
 };
 const workflow = parse(workflowSource) as SmokeWorkflow;
 
 describe("Android smoke workflow", () => {
+  it("reuses the authenticated fixture for explicitly dispatched signed candidates outside the protected environment", () => {
+    const candidate = workflow.jobs["membership-candidate"];
+    expect(candidate?.environment).toBeUndefined();
+    expect(candidate?.if).toContain("github.event_name == 'workflow_dispatch'");
+    expect(candidate?.if).toContain(
+      "startsWith(github.ref, 'refs/heads/issue/')"
+    );
+    expect(candidate?.if).toContain("inputs.candidate_sha == github.sha");
+    expect(candidate?.steps).toBe(workflow.jobs.smoke.steps);
+    expect(JSON.stringify(candidate)).not.toMatch(
+      /secrets\.|android-smoke-main/
+    );
+    const provenance = candidate?.steps.find(
+      (step) => step.name === "Verify signed candidate source"
+    );
+    expect(provenance?.if).toBe("github.job == 'membership-candidate'");
+    expect(provenance?.run).toContain(".commit.verification.verified");
+  });
+
   it("uses an isolated credential-free runner for every applicable pull request", () => {
     const pullRequest = workflow.jobs["pull-request"];
     expect(pullRequest?.if).toBe("github.event_name == 'pull_request'");
