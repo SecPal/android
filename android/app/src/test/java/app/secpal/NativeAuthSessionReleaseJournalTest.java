@@ -1,0 +1,103 @@
+// SPDX-FileCopyrightText: 2026 SecPal Contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package app.secpal;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+
+@RunWith(RobolectricTestRunner.class)
+public class NativeAuthSessionReleaseJournalTest {
+    private static final String ORIGIN = "https://tenant-a.secpal.dev";
+
+    @Test
+    public void completionUsesOneEditAndAcknowledgementOnlyRemovesItsOwnRelease() throws Exception {
+        SharedPreferences preferences = preferences();
+        var cipher = new MemoryCipher();
+        var original = new NativeAuthSessionReleaseJournal(preferences, cipher);
+        SharedPreferences.Editor retiring = preferences.edit().remove("push-tombstone");
+        assertTrue(preferences.edit().putBoolean("push-tombstone", true).commit());
+        original.append(retiring, ORIGIN, "synthetic-previous-authority");
+        assertTrue(original.pending().isEmpty());
+        assertTrue(preferences.contains("push-tombstone"));
+        assertTrue(retiring.commit());
+        assertFalse(preferences.contains("push-tombstone"));
+        SharedPreferences.Editor next = preferences.edit();
+        original.append(next, ORIGIN, "synthetic-later-authority");
+        assertTrue(next.commit());
+
+        var afterRestart = new NativeAuthSessionReleaseJournal(preferences, cipher);
+        List<NativeAuthSessionReleaseJournal.Release> pending = afterRestart.pending();
+        assertEquals(2, pending.size());
+        assertNotEquals(pending.get(0).id, pending.get(1).id);
+        assertFalse(preferences.getAll().toString().contains("synthetic-"));
+        var first = pending.stream().filter(event -> event.authority.contains("previous")).findFirst().orElseThrow();
+        afterRestart.acknowledge(first.id);
+        var remaining = new NativeAuthSessionReleaseJournal(preferences, cipher).pending();
+        assertEquals(1, remaining.size());
+        assertEquals(ORIGIN, remaining.get(0).origin);
+        assertEquals("synthetic-later-authority", remaining.get(0).authority);
+    }
+
+    @Test
+    public void rejectsAnEncryptedReleaseMovedToAnotherPreferenceKey() throws Exception {
+        SharedPreferences preferences = preferences();
+        var journal = new NativeAuthSessionReleaseJournal(preferences, new MemoryCipher());
+        SharedPreferences.Editor editor = preferences.edit();
+        journal.append(editor, ORIGIN, "synthetic-authority");
+        assertTrue(editor.commit());
+        var original = preferences.getAll().entrySet().iterator().next();
+        String key = original.getKey();
+        String wrong = key.substring(0, key.length() - 36) + UUID.randomUUID();
+        assertTrue(preferences.edit().putString(wrong, (String) original.getValue()).commit());
+
+        try {
+            journal.pending();
+            fail("A moved release must not be used");
+        } catch (TokenStorageException expected) {
+            assertEquals("Malformed deferred session release", expected.getMessage());
+        }
+    }
+
+    private static SharedPreferences preferences() {
+        return RuntimeEnvironment.getApplication().getSharedPreferences(
+            "session-release-test-" + UUID.randomUUID(), Context.MODE_PRIVATE
+        );
+    }
+
+    private static final class MemoryCipher implements TokenCipher {
+        private final Map<String, String> encrypted = new HashMap<>();
+
+        @Override
+        public EncryptedTokenPayload encrypt(String plaintext) {
+            String placeholder = UUID.randomUUID().toString();
+            encrypted.put(placeholder, plaintext);
+            return new EncryptedTokenPayload(placeholder, "test-iv");
+        }
+
+        @Override
+        public String decrypt(EncryptedTokenPayload payload) throws TokenStorageException {
+            String ciphertext = encrypted.get(payload.getCiphertext());
+            if (ciphertext == null) {
+                throw new TokenStorageException("Unknown test ciphertext", null);
+            }
+            return ciphertext;
+        }
+    }
+}
