@@ -1718,6 +1718,36 @@ describe("native auth bridge bootstrap injection", () => {
     await Promise.allSettled([activeFetch, queuedFetch, foregroundFetch]);
   });
 
+  it("clears native authority and notifies the frontend on retained authentication rejection", async () => {
+    const dispatchEvent = vi.fn();
+    const { browserFetch, listeners, plugin, sandbox } =
+      await createNativeFetchSchedulerHarness({
+        sandboxOverrides: { Event, dispatchEvent },
+      });
+    const activeFetch = (sandbox.fetch as typeof fetch)(
+      "https://api.secpal.dev/v1/me"
+    );
+    void activeFetch.catch(() => undefined);
+    await vi.waitFor(() => expect(plugin.request).toHaveBeenCalledTimes(1));
+    const queuedFetch = (sandbox.fetch as typeof fetch)(
+      "https://api.secpal.dev/v1/customers"
+    );
+    void queuedFetch.catch(() => undefined);
+    listeners.get("nativeAuthLifecycleChanged")?.({ sessionInvalidated: true });
+
+    await expect(queuedFetch).rejects.toMatchObject({
+      code: "SESSION_INVALIDATED",
+    });
+    await expect(activeFetch).rejects.toMatchObject({
+      code: "SESSION_INVALIDATED",
+    });
+    expect(sandbox.__SecPalNativeAuthState).toMatchObject({ active: false });
+    expect(dispatchEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "secpal:native-auth-logout" })
+    );
+    expect(browserFetch).not.toHaveBeenCalled();
+  });
+
   it("rejects a native completion observed after the absolute WebView lifetime", async () => {
     let now = 0;
     let resolveNativeRequest:
