@@ -294,7 +294,7 @@ final class AndroidPushRebindCoordinator {
         int nextMetadataRevision,
         Credential previous
     ) {
-        if (activeTransaction != null && !activeTransaction.isTerminal()) {
+        if (hasOpenTransition()) {
             return publish(Outcome.of(Outcome.Kind.CONFLICT));
         }
         if (nextMetadataRevision <= 0) {
@@ -345,6 +345,9 @@ final class AndroidPushRebindCoordinator {
             observed.rebindGeneration(),
             observed.state() != null && observed.state().hasPendingRebind()
         );
+        if (!activeTransaction.durablyStaged) {
+            storage.holdLocalRebind(activeTransaction);
+        }
         return publish(Outcome.of(Outcome.Kind.STAGED, activeTransaction));
     }
 
@@ -478,7 +481,7 @@ final class AndroidPushRebindCoordinator {
         int metadataRevision,
         NativeAuthHttpClient.CancellationSignal cancellation
     ) {
-        if (activeTransaction != null && !activeTransaction.isTerminal()) {
+        if (hasOpenTransition()) {
             return publish(Outcome.of(Outcome.Kind.CONFLICT));
         }
         activeTransaction = null;
@@ -686,7 +689,7 @@ final class AndroidPushRebindCoordinator {
         boolean requiresAuthenticationLogout,
         NativeAuthHttpClient.CancellationSignal cancellation
     ) {
-        if (activeTransaction != null && !activeTransaction.isTerminal()) {
+        if (hasOpenTransition()) {
             return publish(Outcome.of(Outcome.Kind.CONFLICT));
         }
         Outcome drained = null;
@@ -783,9 +786,15 @@ final class AndroidPushRebindCoordinator {
     private Outcome terminate(Transaction handle, Outcome outcome) {
         if (handle == activeTransaction) {
             activeTransaction = null;
+            storage.releaseLocalRebind(handle);
         }
         handle.terminate(outcome);
         return outcome;
+    }
+
+    private boolean hasOpenTransition() {
+        return storage.hasLocalRebind()
+            || (activeTransaction != null && !activeTransaction.isTerminal());
     }
 
     private Outcome replayTerminalOutcome(Transaction handle) {

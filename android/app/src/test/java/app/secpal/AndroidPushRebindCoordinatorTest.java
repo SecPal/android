@@ -113,6 +113,41 @@ public class AndroidPushRebindCoordinatorTest {
     }
 
     @Test
+    public void aStagedLocalRebindBlocksTheFirstRegistrationUntilRollback() throws Exception {
+        storage.clear();
+        String installationId = storage.bindRuntime(TENANT_A, 3).installationId();
+        storage.recordToken(TENANT_A, 3, installationId, TOKEN);
+        AndroidPushRebindCoordinator coordinator = coordinator();
+        AndroidPushRebindCoordinator.Outcome staged =
+            coordinator.begin(TENANT_B, 4, credential(TENANT_A, AUTHORITY_A));
+        assertEquals(AndroidPushRebindCoordinator.Outcome.Kind.STAGED, staged.kind());
+
+        AndroidPushRegistrationCoordinator registration = registrationCoordinator();
+        assertEquals(
+            AndroidPushRegistrationCoordinator.Outcome.Kind.RETRYABLE_FAILURE,
+            registration.synchronize(
+                TENANT_A,
+                AUTHORITY_A,
+                new NativeAuthHttpClient.CancellationSignal()
+            ).kind()
+        );
+        assertTrue(registrationTransport.calls.isEmpty());
+        assertEquals(
+            AndroidPushRebindCoordinator.Outcome.Kind.ROLLED_BACK,
+            coordinator.rollback(staged.transaction()).kind()
+        );
+        assertEquals(
+            AndroidPushRegistrationCoordinator.Outcome.Kind.SUCCESS,
+            registration.synchronize(
+                TENANT_A,
+                AUTHORITY_A,
+                new NativeAuthHttpClient.CancellationSignal()
+            ).kind()
+        );
+        assertTrue(storage.load().hasServerRegistration());
+    }
+
+    @Test
     public void rebindRevokesAfterAnInFlightRegistrationUpdate() throws Exception {
         AndroidPushRebindCoordinator coordinator = coordinator();
 

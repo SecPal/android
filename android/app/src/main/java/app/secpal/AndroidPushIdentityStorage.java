@@ -306,6 +306,8 @@ final class AndroidPushIdentityStorage {
     private final InstallationIdFactory installationIdFactory;
     private final Clock clock;
     private final Object registrationTransition = new Object();
+    // Accessed only within withRegistrationTransition.
+    private Object localRebindOwner;
 
     AndroidPushIdentityStorage(Context context) {
         this(
@@ -338,6 +340,20 @@ final class AndroidPushIdentityStorage {
     <T> T withRegistrationTransition(Supplier<T> operation) {
         synchronized (registrationTransition) {
             return operation.get();
+        }
+    }
+
+    boolean hasLocalRebind() {
+        return localRebindOwner != null;
+    }
+
+    void holdLocalRebind(Object owner) {
+        localRebindOwner = owner;
+    }
+
+    void releaseLocalRebind(Object owner) {
+        if (localRebindOwner == owner) {
+            localRebindOwner = null;
         }
     }
 

@@ -331,6 +331,9 @@ final class AndroidPushRegistrationCoordinator {
             if (authority == null) {
                 return publish(Outcome.of(Outcome.Kind.AUTHENTICATION_REJECTED));
             }
+            if (storage.hasLocalRebind()) {
+                return publish(Outcome.of(Outcome.Kind.RETRYABLE_FAILURE));
+            }
             attempt = storage.snapshot();
             candidate = attempt.state();
             if (attempt.tokenRotationRequired()) {
