@@ -5,7 +5,7 @@
  */
 
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -774,6 +774,21 @@ async function runAction(action, options) {
       );
       const expected =
         action === "membership-first" ? fixture.first : fixture.second;
+      const markMembershipStage = (stage) => {
+        if (process.env.SMOKE_STEP_FILE) {
+          writeFileSync(process.env.SMOKE_STEP_FILE, `${action}-${stage}\n`);
+        }
+      };
+      if (action === "membership-restart") {
+        markMembershipStage("await-restored-application");
+        await waitForState(
+          "restored runtime and native session",
+          (value) =>
+            value.runtimeConfigured === true && value.nativeAuthActive === true,
+          options
+        );
+      }
+      markMembershipStage("check-active-membership");
       if (action === "membership-denied") {
         await evaluateInWebView(
           `(${verifyPlannedMembershipDenial.toString()})(globalThis, ${JSON.stringify(fixture.planned)})`,
@@ -786,6 +801,7 @@ async function runAction(action, options) {
           options
         );
       }
+      markMembershipStage("check-resource-scope");
       await evaluateInWebView(
         `(${verifyMembershipScope.toString()})(globalThis, ${JSON.stringify(expected)}).then(() => null)`,
         options
