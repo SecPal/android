@@ -25,6 +25,7 @@ final class AndroidPushIdentityStorage {
     static final String REBIND_GENERATION_KEY =
         "android_push_rebind_generation";
     private static final String PREFERENCES_NAME = "secpal_native_auth";
+    private static AndroidPushIdentityStorage processStorage;
     private static final int STATE_SCHEMA_VERSION = 1;
     private static final int MAX_PUSH_TOKEN_CHARACTERS = 4 * 1024;
     static final int MAX_AUTH_TOKEN_CHARACTERS = 64 * 1024;
@@ -309,7 +310,18 @@ final class AndroidPushIdentityStorage {
     // Accessed only within withRegistrationTransition.
     private Object localRebindOwner;
 
-    AndroidPushIdentityStorage(Context context) {
+    /**
+     * Shares both the state monitor and the registration transition across
+     * plugin instances in the Android application process.
+     */
+    static synchronized AndroidPushIdentityStorage forApplication(Context context) {
+        if (processStorage == null) {
+            processStorage = new AndroidPushIdentityStorage(context.getApplicationContext());
+        }
+        return processStorage;
+    }
+
+    private AndroidPushIdentityStorage(Context context) {
         this(
             context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE),
             new KeystoreTokenCipher(
@@ -321,6 +333,7 @@ final class AndroidPushIdentityStorage {
         );
     }
 
+    /** Allows isolated storage and restart simulations in local tests. */
     AndroidPushIdentityStorage(
         SharedPreferences preferences,
         TokenCipher cipher,

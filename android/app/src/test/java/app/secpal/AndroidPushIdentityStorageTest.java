@@ -10,19 +10,26 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.SharedPreferences;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 
 @RunWith(RobolectricTestRunner.class)
 public class AndroidPushIdentityStorageTest {
@@ -31,6 +38,29 @@ public class AndroidPushIdentityStorageTest {
     private static final String AUTH_TOKEN = "native-auth-token";
     private static final String TOKEN =
         "fcm-token-one-1234567890abcdefghijklmnopqrstuvwxyz";
+
+    @Test
+    public void recreatedPluginContextsShareTheProcessStorageOwner() throws Exception {
+        Context application = RuntimeEnvironment.getApplication();
+        Context first = new ContextWrapper(application);
+        Context recreated = new ContextWrapper(application);
+        CountDownLatch begin = new CountDownLatch(1);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var before = workers.submit(() -> {
+                assertTrue(begin.await(5, TimeUnit.SECONDS));
+                return AndroidPushIdentityStorage.forApplication(first);
+            });
+            var after = workers.submit(() -> {
+                assertTrue(begin.await(5, TimeUnit.SECONDS));
+                return AndroidPushIdentityStorage.forApplication(recreated);
+            });
+            begin.countDown();
+            assertSame(before.get(5, TimeUnit.SECONDS), after.get(5, TimeUnit.SECONDS));
+        } finally {
+            workers.shutdownNow();
+        }
+    }
 
     @Test
     public void runtimeOriginRequiresCanonicalBareHttpsOrigin() throws Exception {
