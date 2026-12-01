@@ -14,14 +14,18 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PluginCall;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -34,7 +38,7 @@ public class NativeAuthSessionReleaseJournalTest {
     private static final String ORIGIN = "https://tenant-a.secpal.dev";
 
     @Test
-    public void recoveringAnInterruptedMembershipRotationInvalidatesWebViewBeforeDeferredLogout()
+    public void cancellingAFencedMembershipRotationInvalidatesWebViewBeforeDeferredLogout()
         throws Exception {
         var storage = new KeystoreTokenStorage(preferences(), new MemoryCipher());
         var push = new AndroidPushIdentityStorage(preferences(), new MemoryCipher(),
@@ -42,8 +46,16 @@ public class NativeAuthSessionReleaseJournalTest {
         var rebind = new AndroidPushRebindCoordinator(push,
             new AndroidPushRevocationCoordinator(push, null, status -> {}), status -> {});
         var journal = new NativeAuthSessionReleaseJournal(preferences(), new MemoryCipher());
+        var selectionStarted = new CountDownLatch(1);
+        var releaseSelection = new CountDownLatch(1);
+        var rejection = new AtomicReference<String>();
         List<String> events = new ArrayList<>();
         var plugin = new SecPalNativeAuthPlugin() {
+            @Override
+            public Context getContext() {
+                return RuntimeEnvironment.getApplication();
+            }
+
             @Override
             protected void notifyListeners(String event, JSObject payload, boolean retained) {
                 if (payload.optBoolean("sessionInvalidated")) {
@@ -54,21 +66,54 @@ public class NativeAuthSessionReleaseJournalTest {
         var release = new NativeAuthDeferredSessionRelease(journal, rebind::completeSessionRelease,
             (origin, authority, cancellation) -> events.add(origin + "/" + authority));
         ReflectionHelpers.setField(plugin, "tokenStorage", storage);
+        ReflectionHelpers.setField(plugin, "apiBaseUrl", ORIGIN);
+        ReflectionHelpers.setField(plugin, "androidPushIdentityStorage", push);
         ReflectionHelpers.setField(plugin, "androidPushRebindCoordinator", rebind);
         ReflectionHelpers.setField(plugin, "deferredSessionRelease", release);
+        ReflectionHelpers.setField(plugin, "networkState", new NetworkState() {
+            @Override
+            boolean isNetworkAvailable(Context context) {
+                return true;
+            }
+        });
+        ReflectionHelpers.setField(plugin, "httpClient", new NativeAuthHttpClient() {
+            @Override
+            MembershipSelection selectMembership(String origin, String token, String target,
+                CancellationSignal cancellation) throws IOException {
+                selectionStarted.countDown();
+                try {
+                    releaseSelection.await();
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                }
+                throw new InterruptedIOException("Selection interrupted");
+            }
+        });
         NativeAuthTaskExecutor executor = ReflectionHelpers.getField(plugin, "taskExecutor");
 
         try {
             storage.saveToken("synthetic-previous-authority");
-            storage.beginMembershipRotation(ORIGIN, "synthetic-previous-authority");
-            ReflectionHelpers.callInstanceMethod(plugin, "retryDeferredSessionRelease");
+            var args = new JSObject().put("membershipId", "0193c0c4-9c00-7000-8000-000000000001");
+            plugin.selectMembership(new PluginCall(null, "test", "selection", "selectMembership", args) {
+                @Override
+                public void reject(String message, String code) {
+                    rejection.set(code);
+                }
+            });
+            assertTrue(selectionStarted.await(5, TimeUnit.SECONDS));
+            assertNull(storage.getToken());
+            Map<String, ?> tasks = ReflectionHelpers.getField(executor, "authenticatedTasks");
+            assertEquals(1, tasks.size());
+            assertTrue(executor.cancelAuthenticated(tasks.keySet().iterator().next()));
             assertTrue(executor.awaitIdleForTest(5, TimeUnit.SECONDS));
 
+            assertEquals("REQUEST_CANCELLED", rejection.get());
             assertEquals(List.of("nativeAuthLifecycleChanged:true", ORIGIN + "/synthetic-previous-authority"), events);
             assertNull(storage.getToken());
             assertNull(storage.pendingMembershipRotation());
             assertTrue(journal.pending().isEmpty());
         } finally {
+            releaseSelection.countDown();
             executor.shutdownNow();
         }
     }

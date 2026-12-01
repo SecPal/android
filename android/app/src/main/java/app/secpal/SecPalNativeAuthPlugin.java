@@ -431,6 +431,9 @@ public class SecPalNativeAuthPlugin extends Plugin {
         NativeAuthTaskExecutor.SubmitResult submitted = taskExecutor.submitSessionTransition(
             requestId, 0,
             () -> {
+                if (!taskExecutor.deferSessionTransitionCleanup(requestId, this::retryDeferredSessionRelease)) {
+                    return;
+                }
                 try {
                     String origin = apiBaseUrl;
                     String token = readActiveAuthority(origin);
@@ -447,12 +450,9 @@ public class SecPalNativeAuthPlugin extends Plugin {
                         return;
                     }
                     if (!androidPushRebindCoordinator.completeSessionRelease(origin, token, cancellation)) {
-                        taskExecutor.deferSessionTransitionCompletion(requestId, () -> {
-                            settleOnce(settled, () -> call.reject(
-                                "Previous Android push registration cleanup is pending", "PUSH_CLEANUP_PENDING"
-                            ));
-                            retryDeferredSessionRelease();
-                        });
+                        taskExecutor.deferSessionTransitionCompletion(requestId, () -> settleOnce(settled, () -> call.reject(
+                            "Previous Android push registration cleanup is pending", "PUSH_CLEANUP_PENDING"
+                        )));
                         return;
                     }
                     if (!taskExecutor.completeAuthenticatedMutation(requestId, () ->
@@ -478,22 +478,17 @@ public class SecPalNativeAuthPlugin extends Plugin {
                         requestDeferredRelease(origin, selection.token());
                         throw exception;
                     }
-                    taskExecutor.deferSessionTransitionCompletion(requestId, () -> {
-                        settleOnce(settled, () -> call.resolve(selection.context()));
-                        retryDeferredSessionRelease();
-                    });
+                    taskExecutor.deferSessionTransitionCompletion(requestId, () ->
+                        settleOnce(settled, () -> call.resolve(selection.context()))
+                    );
                 } catch (IOException | JSONException | NativeAuthHttpException | NetworkUnavailableException exception) {
-                    taskExecutor.deferSessionTransitionCompletion(requestId, () -> {
-                        settleOnce(settled, () -> rejectCall(call, exception));
-                        retryDeferredSessionRelease();
-                    });
+                    taskExecutor.deferSessionTransitionCompletion(requestId, () ->
+                        settleOnce(settled, () -> rejectCall(call, exception))
+                    );
                 } catch (TokenStorageException exception) {
-                    taskExecutor.deferSessionTransitionCompletion(requestId, () -> {
-                        settleOnce(settled, () -> call.reject(
-                            "Failed to commit Android membership selection", "TOKEN_STORAGE_ERROR"
-                        ));
-                        retryDeferredSessionRelease();
-                    });
+                    taskExecutor.deferSessionTransitionCompletion(requestId, () -> settleOnce(settled, () -> call.reject(
+                        "Failed to commit Android membership selection", "TOKEN_STORAGE_ERROR"
+                    )));
                 }
             },
             reason -> cancellation.cancel(),
