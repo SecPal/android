@@ -430,16 +430,23 @@ class NativeAuthTaskExecutor {
         }
     }
 
-    <E extends Exception> void invalidateAndRunSessionMutation(CheckedMutation<E> mutation)
-        throws E {
+    void runRejectedSessionTransition(String initiatingRequestId, Runnable transition) {
         synchronized (generationLock) {
-            sessionTransitions.incrementAndGet();
-            try {
-                invalidateAuthenticatedLocked("SESSION_INVALIDATED");
-                mutation.run();
-            } finally {
-                endSessionTransition();
+            ManagedTask initiating = authenticatedTasks.get(initiatingRequestId);
+            if (initiating == null || initiating.isCancelled()
+                || initiating.runner != Thread.currentThread()
+                || initiating.submittedGeneration != generation.get()
+                || sessionTransitions.get() > 0) {
+                return;
             }
+            sessionTransitions.incrementAndGet();
+            evictQueuedOrdinaryTasksLocked("SESSION_INVALIDATED");
+            invalidateAuthenticatedLocked("SESSION_INVALIDATED", initiating);
+        }
+        try {
+            transition.run();
+        } finally {
+            endSessionTransition();
         }
     }
 
@@ -589,12 +596,18 @@ class NativeAuthTaskExecutor {
     }
 
     private void invalidateAuthenticatedLocked(String reasonCode) {
+        invalidateAuthenticatedLocked(reasonCode, null);
+    }
+
+    private void invalidateAuthenticatedLocked(String reasonCode, ManagedTask initiating) {
         generation.incrementAndGet();
         if ("SESSION_INVALIDATED".equals(reasonCode)) {
             sessionGeneration.incrementAndGet();
         }
         for (ManagedTask task : new ArrayList<>(authenticatedTasks.values())) {
-            task.cancel(reasonCode);
+            if (task != initiating) {
+                task.cancel(reasonCode);
+            }
         }
     }
 

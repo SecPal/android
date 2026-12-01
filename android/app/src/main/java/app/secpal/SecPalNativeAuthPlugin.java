@@ -337,12 +337,11 @@ public class SecPalNativeAuthPlugin extends Plugin {
                         settleOnce(settled, () -> call.resolve(response));
                     });
                 } catch (IOException | JSONException | NativeAuthHttpException | NetworkUnavailableException exception) {
-                    taskExecutor.completeAuthenticated(requestId, () -> {
-                        settleOnce(settled, () -> {
-                            maybeClearToken(exception);
-                            rejectCall(call, exception);
-                        });
-                    });
+                    completeAuthenticationRequest(
+                        requestId,
+                        isAuthenticationRejection(exception),
+                        () -> settleOnce(settled, () -> rejectCall(call, exception))
+                    );
                 } catch (TokenStorageException exception) {
                     taskExecutor.completeAuthenticated(requestId, () -> {
                         settleOnce(
@@ -920,22 +919,18 @@ public class SecPalNativeAuthPlugin extends Plugin {
                         cancellation
                     );
 
-                    taskExecutor.completeAuthenticated(requestId, () -> {
-                        settleOnce(settled, () -> {
-                            Integer statusCode = response.getInteger("status");
-                            if (statusCode != null && statusCode == 401) {
-                                maybeClearToken(new NativeAuthHttpException("Unauthenticated", 401));
-                            }
-                            call.resolve(response);
-                        });
-                    });
+                    Integer statusCode = response.getInteger("status");
+                    completeAuthenticationRequest(
+                        requestId,
+                        statusCode != null && statusCode == 401,
+                        () -> settleOnce(settled, () -> call.resolve(response))
+                    );
                 } catch (IOException | NativeAuthHttpException | NetworkUnavailableException exception) {
-                    taskExecutor.completeAuthenticated(requestId, () -> {
-                        settleOnce(settled, () -> {
-                            maybeClearToken(exception);
-                            rejectCall(call, exception);
-                        });
-                    });
+                    completeAuthenticationRequest(
+                        requestId,
+                        isAuthenticationRejection(exception),
+                        () -> settleOnce(settled, () -> rejectCall(call, exception))
+                    );
                 } catch (TokenStorageException exception) {
                     taskExecutor.completeAuthenticated(requestId, () -> {
                         settleOnce(
@@ -1998,13 +1993,23 @@ public class SecPalNativeAuthPlugin extends Plugin {
         return getContext().getSharedPreferences(NATIVE_AUTH_PREFERENCES_NAME, Context.MODE_PRIVATE);
     }
 
-    private void maybeClearToken(Exception exception) {
-        if (exception instanceof NativeAuthHttpException) {
-            NativeAuthHttpException httpException = (NativeAuthHttpException) exception;
+    private static boolean isAuthenticationRejection(Exception exception) {
+        return exception instanceof NativeAuthHttpException httpException
+            && httpException.getStatusCode() == 401;
+    }
 
-            if (httpException.getStatusCode() == 401) {
-                taskExecutor.invalidateAndRunSessionMutation(tokenStorage::clearToken);
-            }
+    private void completeAuthenticationRequest(
+        String requestId,
+        boolean authenticationRejected,
+        Runnable completion
+    ) {
+        if (authenticationRejected) {
+            taskExecutor.runRejectedSessionTransition(requestId, () -> {
+                tokenStorage.clearToken();
+                completion.run();
+            });
+        } else {
+            taskExecutor.completeAuthenticated(requestId, completion);
         }
     }
 
