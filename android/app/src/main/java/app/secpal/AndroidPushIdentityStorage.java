@@ -25,6 +25,8 @@ final class AndroidPushIdentityStorage {
     static final String REBIND_GENERATION_KEY =
         "android_push_rebind_generation";
     private static final String PREFERENCES_NAME = "secpal_native_auth";
+    // The durable preferences file is shared by all owners in this application process.
+    private static final Object STATE_TRANSITION = new Object();
     private static final int STATE_SCHEMA_VERSION = 1;
     private static final int MAX_PUSH_TOKEN_CHARACTERS = 4 * 1024;
     static final int MAX_AUTH_TOKEN_CHARACTERS = 64 * 1024;
@@ -357,187 +359,150 @@ final class AndroidPushIdentityStorage {
         }
     }
 
-    synchronized State bindRuntime(String apiOrigin, int metadataRevision)
+    State bindRuntime(String apiOrigin, int metadataRevision)
         throws TokenStorageException {
-        return bindRuntime(apiOrigin, metadataRevision, null);
+        synchronized (STATE_TRANSITION) {
+            return bindRuntime(apiOrigin, metadataRevision, null);
+        }
     }
 
-    synchronized State bindRuntime(
+    State bindRuntime(
         String apiOrigin,
         int metadataRevision,
         String previousAuthToken
     ) throws TokenStorageException {
-        return bindRuntime(apiOrigin, metadataRevision, previousAuthToken, null);
+        synchronized (STATE_TRANSITION) {
+            return bindRuntime(apiOrigin, metadataRevision, previousAuthToken, null);
+        }
     }
 
     /**
      * Binds the runtime, applying only while the binding still matches
      * {@code expected}. See {@link #requireUnchangedBinding}.
      */
-    synchronized State bindRuntime(
+    State bindRuntime(
         String apiOrigin,
         int metadataRevision,
         String previousAuthToken,
         Snapshot expected
     ) throws TokenStorageException {
-        String normalizedOrigin = requireApiOrigin(apiOrigin);
-        if (metadataRevision <= 0) {
-            throw new TokenStorageException(
-                "Android push runtime metadata revision is invalid",
-                new IllegalArgumentException("metadataRevision")
-            );
-        }
+        synchronized (STATE_TRANSITION) {
+            String normalizedOrigin = requireApiOrigin(apiOrigin);
+            if (metadataRevision <= 0) {
+                throw new TokenStorageException(
+                    "Android push runtime metadata revision is invalid",
+                    new IllegalArgumentException("metadataRevision")
+                );
+            }
 
-        Snapshot currentSnapshot = snapshot();
-        State current = currentSnapshot.state();
-        requireUnchangedBinding(expected, currentSnapshot);
-        if (current != null
-            && normalizedOrigin.equals(current.apiOrigin())
-            && metadataRevision == current.metadataRevision()) {
-            return current;
-        }
-        if (current != null && current.hasPendingRevocation()) {
-            throw new TokenStorageException(
-                "Previous Android push registration cleanup is still pending",
-                new IllegalStateException("pendingRevocation")
-            );
-        }
+            Snapshot currentSnapshot = snapshot();
+            State current = currentSnapshot.state();
+            requireUnchangedBinding(expected, currentSnapshot);
+            if (current != null
+                && normalizedOrigin.equals(current.apiOrigin())
+                && metadataRevision == current.metadataRevision()) {
+                return current;
+            }
+            if (current != null && current.hasPendingRevocation()) {
+                throw new TokenStorageException(
+                    "Previous Android push registration cleanup is still pending",
+                    new IllegalStateException("pendingRevocation")
+                );
+            }
 
-        String pendingRevocationAuthToken = current != null
-            && current.hasServerRegistration()
-            ? normalizePendingAuthToken(
-                current.hasPendingRebind()
-                    && normalizedOrigin.equals(current.pendingRebindApiOrigin())
-                    ? current.pendingRebindAuthToken()
-                    : previousAuthToken
-            )
-            : null;
-        if (current != null
-            && current.hasServerRegistration()
-            && pendingRevocationAuthToken == null) {
-            throw new TokenStorageException(
-                "Android push revocation authority is unavailable",
-                new IllegalArgumentException("previousAuthToken")
-            );
-        }
-        String pendingRevocationApiOrigin = current != null
-            && current.hasServerRegistration()
-            ? current.apiOrigin()
-            : null;
-        String pendingRevocationInstallationId = current != null
-            && current.hasServerRegistration()
-            ? current.installationId()
-            : null;
-        boolean revokePreviousAuthentication = pendingRevocationAuthToken != null
-            && !normalizedOrigin.equals(current.apiOrigin());
+            String pendingRevocationAuthToken = current != null
+                && current.hasServerRegistration()
+                ? normalizePendingAuthToken(
+                    current.hasPendingRebind()
+                        && normalizedOrigin.equals(current.pendingRebindApiOrigin())
+                        ? current.pendingRebindAuthToken()
+                        : previousAuthToken
+                )
+                : null;
+            if (current != null
+                && current.hasServerRegistration()
+                && pendingRevocationAuthToken == null) {
+                throw new TokenStorageException(
+                    "Android push revocation authority is unavailable",
+                    new IllegalArgumentException("previousAuthToken")
+                );
+            }
+            String pendingRevocationApiOrigin = current != null
+                && current.hasServerRegistration()
+                ? current.apiOrigin()
+                : null;
+            String pendingRevocationInstallationId = current != null
+                && current.hasServerRegistration()
+                ? current.installationId()
+                : null;
+            boolean revokePreviousAuthentication = pendingRevocationAuthToken != null
+                && !normalizedOrigin.equals(current.apiOrigin());
 
-        State replacement = new State(
-            normalizedOrigin,
-            metadataRevision,
-            installationIdFactory.create(),
-            null,
-            0,
-            null,
-            null,
-            0,
-            pendingRevocationApiOrigin,
-            pendingRevocationInstallationId,
-            pendingRevocationAuthToken,
-            revokePreviousAuthentication,
-            null,
-            null,
-            false
-        );
-        save(
-            replacement,
-            false,
-            replacement.hasPendingRevocation()
-        );
-        return replacement;
+            State replacement = new State(
+                normalizedOrigin,
+                metadataRevision,
+                installationIdFactory.create(),
+                null,
+                0,
+                null,
+                null,
+                0,
+                pendingRevocationApiOrigin,
+                pendingRevocationInstallationId,
+                pendingRevocationAuthToken,
+                revokePreviousAuthentication,
+                null,
+                null,
+                false
+            );
+            save(
+                replacement,
+                false,
+                replacement.hasPendingRevocation()
+            );
+            return replacement;
+        }
     }
 
-    synchronized void prepareRuntimeRebind(
+    void prepareRuntimeRebind(
         String nextApiOrigin,
         String previousAuthToken
     ) throws TokenStorageException {
-        prepareRuntimeRebind(nextApiOrigin, previousAuthToken, null);
+        synchronized (STATE_TRANSITION) {
+            prepareRuntimeRebind(nextApiOrigin, previousAuthToken, null);
+        }
     }
 
     /**
      * Stages a runtime rebind, applying only while the binding still matches
      * {@code expected}. See {@link #requireUnchangedBinding}.
      */
-    synchronized Snapshot prepareRuntimeRebind(
+    Snapshot prepareRuntimeRebind(
         String nextApiOrigin,
         String previousAuthToken,
         Snapshot expected
     ) throws TokenStorageException {
-        String normalizedOrigin = requireApiOrigin(nextApiOrigin);
-        Snapshot currentSnapshot = snapshot();
-        State current = currentSnapshot.state();
-        requireUnchangedBinding(expected, currentSnapshot);
-        if (current == null
-            || !current.hasServerRegistration()) {
-            return currentSnapshot;
-        }
-        if (current.hasPendingRevocation()) {
-            throw new TokenStorageException(
-                "Previous Android push registration cleanup is still pending",
-                new IllegalStateException("pendingRevocation")
-            );
-        }
-        String normalizedAuthToken = normalizePendingAuthToken(previousAuthToken);
-        if (normalizedAuthToken == null) {
-            throw new TokenStorageException(
-                "Android push rebind authority is unavailable",
-                new IllegalArgumentException("previousAuthToken")
-            );
-        }
-        State prepared = new State(
-            current.apiOrigin(),
-            current.metadataRevision(),
-            current.installationId(),
-            current.token(),
-            current.tokenReceivedAt(),
-            current.registeredFingerprint,
-            current.registeredCredentialFingerprint,
-            current.registeredAt,
-            current.pendingRevocationApiOrigin(),
-            current.pendingRevocationInstallationId(),
-            current.pendingRevocationAuthToken(),
-            current.pendingRevocationRequiresAuthenticationLogout(),
-            normalizedOrigin,
-            normalizedAuthToken,
-            current.isReconfigurationRequired()
-        );
-        long stagedGeneration = currentSnapshot.rebindGeneration() + 1L;
-        save(prepared, false, false, stagedGeneration);
-        return new Snapshot(
-            prepared,
-            currentSnapshot.tokenRotationRequired(),
-            stagedGeneration
-        );
-    }
-
-    synchronized void prepareRuntimeReset(String authToken)
-        throws TokenStorageException {
-        State current = load();
-        if (current == null) {
-            return;
-        }
-        if (current.hasPendingRevocation()) {
-            if (current.hasServerRegistration()) {
+        synchronized (STATE_TRANSITION) {
+            String normalizedOrigin = requireApiOrigin(nextApiOrigin);
+            Snapshot currentSnapshot = snapshot();
+            State current = currentSnapshot.state();
+            requireUnchangedBinding(expected, currentSnapshot);
+            if (current == null
+                || !current.hasServerRegistration()) {
+                return currentSnapshot;
+            }
+            if (current.hasPendingRevocation()) {
                 throw new TokenStorageException(
                     "Previous Android push registration cleanup is still pending",
                     new IllegalStateException("pendingRevocation")
                 );
             }
-            String pendingAuthToken = current.pendingRevocationAuthToken();
-            if (current.apiOrigin().equals(current.pendingRevocationApiOrigin())) {
-                String currentAuthToken = normalizePendingAuthToken(authToken);
-                if (currentAuthToken != null) {
-                    pendingAuthToken = currentAuthToken;
-                }
+            String normalizedAuthToken = normalizePendingAuthToken(previousAuthToken);
+            if (normalizedAuthToken == null) {
+                throw new TokenStorageException(
+                    "Android push rebind authority is unavailable",
+                    new IllegalArgumentException("previousAuthToken")
+                );
             }
             State prepared = new State(
                 current.apiOrigin(),
@@ -550,174 +515,231 @@ final class AndroidPushIdentityStorage {
                 current.registeredAt,
                 current.pendingRevocationApiOrigin(),
                 current.pendingRevocationInstallationId(),
-                pendingAuthToken,
-                true,
-                null,
-                null,
+                current.pendingRevocationAuthToken(),
+                current.pendingRevocationRequiresAuthenticationLogout(),
+                normalizedOrigin,
+                normalizedAuthToken,
                 current.isReconfigurationRequired()
             );
-            save(prepared);
-            return;
+            long stagedGeneration = currentSnapshot.rebindGeneration() + 1L;
+            save(prepared, false, false, stagedGeneration);
+            return new Snapshot(
+                prepared,
+                currentSnapshot.tokenRotationRequired(),
+                stagedGeneration
+            );
         }
-        if (!current.hasServerRegistration()) {
-            return;
-        }
-        prepareRuntimeRebind(current.apiOrigin(), authToken);
     }
 
-    synchronized void retainLegacyInstallationForRevocation(
+    void prepareRuntimeReset(String authToken)
+        throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            State current = load();
+            if (current == null) {
+                return;
+            }
+            if (current.hasPendingRevocation()) {
+                if (current.hasServerRegistration()) {
+                    throw new TokenStorageException(
+                        "Previous Android push registration cleanup is still pending",
+                        new IllegalStateException("pendingRevocation")
+                    );
+                }
+                String pendingAuthToken = current.pendingRevocationAuthToken();
+                if (current.apiOrigin().equals(current.pendingRevocationApiOrigin())) {
+                    String currentAuthToken = normalizePendingAuthToken(authToken);
+                    if (currentAuthToken != null) {
+                        pendingAuthToken = currentAuthToken;
+                    }
+                }
+                State prepared = new State(
+                    current.apiOrigin(),
+                    current.metadataRevision(),
+                    current.installationId(),
+                    current.token(),
+                    current.tokenReceivedAt(),
+                    current.registeredFingerprint,
+                    current.registeredCredentialFingerprint,
+                    current.registeredAt,
+                    current.pendingRevocationApiOrigin(),
+                    current.pendingRevocationInstallationId(),
+                    pendingAuthToken,
+                    true,
+                    null,
+                    null,
+                    current.isReconfigurationRequired()
+                );
+                save(prepared);
+                return;
+            }
+            if (!current.hasServerRegistration()) {
+                return;
+            }
+            prepareRuntimeRebind(current.apiOrigin(), authToken);
+        }
+    }
+
+    void retainLegacyInstallationForRevocation(
         String installationId,
         String authToken
     ) throws TokenStorageException {
-        String normalizedInstallationId = installationId == null
-            ? ""
-            : installationId.trim();
-        if (!isUuid(normalizedInstallationId)) {
-            throw new TokenStorageException(
-                "Legacy Android push installation identifier is invalid",
-                new IllegalArgumentException("installationId")
-            );
-        }
-        State current = load();
-        if (current == null) {
-            throw new TokenStorageException(
-                "Android push runtime binding is unavailable",
-                new IllegalStateException("runtimeBinding")
-            );
-        }
-        if (normalizedInstallationId.equals(current.installationId())) {
-            return;
-        }
-        if (current.hasPendingRevocation()) {
-            if (current.apiOrigin().equals(current.pendingRevocationApiOrigin())
-                && normalizedInstallationId.equals(
-                    current.pendingRevocationInstallationId()
-                )) {
+        synchronized (STATE_TRANSITION) {
+            String normalizedInstallationId = installationId == null
+                ? ""
+                : installationId.trim();
+            if (!isUuid(normalizedInstallationId)) {
+                throw new TokenStorageException(
+                    "Legacy Android push installation identifier is invalid",
+                    new IllegalArgumentException("installationId")
+                );
+            }
+            State current = load();
+            if (current == null) {
+                throw new TokenStorageException(
+                    "Android push runtime binding is unavailable",
+                    new IllegalStateException("runtimeBinding")
+                );
+            }
+            if (normalizedInstallationId.equals(current.installationId())) {
                 return;
             }
-            throw new TokenStorageException(
-                "Previous Android push registration cleanup is still pending",
-                new IllegalStateException("pendingRevocation")
+            if (current.hasPendingRevocation()) {
+                if (current.apiOrigin().equals(current.pendingRevocationApiOrigin())
+                    && normalizedInstallationId.equals(
+                        current.pendingRevocationInstallationId()
+                    )) {
+                    return;
+                }
+                throw new TokenStorageException(
+                    "Previous Android push registration cleanup is still pending",
+                    new IllegalStateException("pendingRevocation")
+                );
+            }
+            String normalizedAuthToken = normalizePendingAuthToken(authToken);
+            if (normalizedAuthToken == null) {
+                throw new TokenStorageException(
+                    "Legacy Android push revocation authority is unavailable",
+                    new IllegalArgumentException("authToken")
+                );
+            }
+            State retained = new State(
+                current.apiOrigin(),
+                current.metadataRevision(),
+                current.installationId(),
+                current.token(),
+                current.tokenReceivedAt(),
+                current.registeredFingerprint,
+                current.registeredCredentialFingerprint,
+                current.registeredAt,
+                current.apiOrigin(),
+                normalizedInstallationId,
+                normalizedAuthToken,
+                false,
+                current.pendingRebindApiOrigin(),
+                current.pendingRebindAuthToken(),
+                current.isReconfigurationRequired()
             );
+            save(retained, false, true);
         }
-        String normalizedAuthToken = normalizePendingAuthToken(authToken);
-        if (normalizedAuthToken == null) {
-            throw new TokenStorageException(
-                "Legacy Android push revocation authority is unavailable",
-                new IllegalArgumentException("authToken")
-            );
-        }
-        State retained = new State(
-            current.apiOrigin(),
-            current.metadataRevision(),
-            current.installationId(),
-            current.token(),
-            current.tokenReceivedAt(),
-            current.registeredFingerprint,
-            current.registeredCredentialFingerprint,
-            current.registeredAt,
-            current.apiOrigin(),
-            normalizedInstallationId,
-            normalizedAuthToken,
-            false,
-            current.pendingRebindApiOrigin(),
-            current.pendingRebindAuthToken(),
-            current.isReconfigurationRequired()
-        );
-        save(retained, false, true);
     }
 
-    synchronized State retainCurrentRegistrationForRevocation(
+    State retainCurrentRegistrationForRevocation(
         String authToken,
         boolean revokeAuthentication
     )
         throws TokenStorageException {
-        return retainCurrentRegistrationForRevocation(
-            authToken,
-            revokeAuthentication,
-            null
-        );
+        synchronized (STATE_TRANSITION) {
+            return retainCurrentRegistrationForRevocation(
+                authToken,
+                revokeAuthentication,
+                null
+            );
+        }
     }
 
     /**
      * Retains the current registration for revocation, applying only while the
      * binding still matches {@code expected}. See {@link #requireUnchangedBinding}.
      */
-    synchronized State retainCurrentRegistrationForRevocation(
+    State retainCurrentRegistrationForRevocation(
         String authToken,
         boolean revokeAuthentication,
         Snapshot expected
     )
         throws TokenStorageException {
-        Snapshot currentSnapshot = snapshot();
-        State current = currentSnapshot.state();
-        requireUnchangedBinding(expected, currentSnapshot);
-        if (current == null || !current.hasServerRegistration()) {
-            return current;
-        }
-        if (current.hasPendingRevocation()) {
-            throw new TokenStorageException(
-                "Previous Android push registration cleanup is still pending",
-                new IllegalStateException("pendingRevocation")
+        synchronized (STATE_TRANSITION) {
+            Snapshot currentSnapshot = snapshot();
+            State current = currentSnapshot.state();
+            requireUnchangedBinding(expected, currentSnapshot);
+            if (current == null || !current.hasServerRegistration()) {
+                return current;
+            }
+            if (current.hasPendingRevocation()) {
+                throw new TokenStorageException(
+                    "Previous Android push registration cleanup is still pending",
+                    new IllegalStateException("pendingRevocation")
+                );
+            }
+            String retainedAuthToken = normalizePendingAuthToken(
+                authToken != null
+                    ? authToken
+                    : current.pendingRebindAuthToken()
             );
-        }
-        String retainedAuthToken = normalizePendingAuthToken(
-            authToken != null
-                ? authToken
-                : current.pendingRebindAuthToken()
-        );
-        if (retainedAuthToken == null) {
-            throw new TokenStorageException(
-                "Android push revocation authority is unavailable",
-                new IllegalArgumentException("authToken")
+            if (retainedAuthToken == null) {
+                throw new TokenStorageException(
+                    "Android push revocation authority is unavailable",
+                    new IllegalArgumentException("authToken")
+                );
+            }
+            State retained = new State(
+                current.apiOrigin(),
+                current.metadataRevision(),
+                installationIdFactory.create(),
+                current.token(),
+                current.tokenReceivedAt(),
+                null,
+                null,
+                0,
+                current.apiOrigin(),
+                current.installationId(),
+                retainedAuthToken,
+                revokeAuthentication,
+                null,
+                null,
+                false
             );
+            boolean tokenRotationComplete = current.tokenChangedSinceRegistration();
+            save(
+                retained,
+                tokenRotationComplete,
+                !tokenRotationComplete
+            );
+            return retained;
         }
-        State retained = new State(
-            current.apiOrigin(),
-            current.metadataRevision(),
-            installationIdFactory.create(),
-            current.token(),
-            current.tokenReceivedAt(),
-            null,
-            null,
-            0,
-            current.apiOrigin(),
-            current.installationId(),
-            retainedAuthToken,
-            revokeAuthentication,
-            null,
-            null,
-            false
-        );
-        boolean tokenRotationComplete = current.tokenChangedSinceRegistration();
-        save(
-            retained,
-            tokenRotationComplete,
-            !tokenRotationComplete
-        );
-        return retained;
     }
 
-    synchronized State invalidateCurrentIdentityForTokenRotation()
+    State invalidateCurrentIdentityForTokenRotation()
         throws TokenStorageException {
-        State current = load();
-        if (current == null) {
-            invalidateUnreadableIdentityForTokenRotation();
-            return null;
+        synchronized (STATE_TRANSITION) {
+            State current = load();
+            if (current == null) {
+                invalidateUnreadableIdentityForTokenRotation();
+                return null;
+            }
+            if (current.hasServerRegistration()) {
+                throw new TokenStorageException(
+                    "Android push registration must be retained before identity rotation",
+                    new IllegalStateException("serverRegistration")
+                );
+            }
+            if (!current.hasPendingRevocation()) {
+                invalidateUnreadableIdentityForTokenRotation();
+                return null;
+            }
+            State retained = replacementRetainingPendingRevocation(current);
+            save(retained, false, true);
+            return retained;
         }
-        if (current.hasServerRegistration()) {
-            throw new TokenStorageException(
-                "Android push registration must be retained before identity rotation",
-                new IllegalStateException("serverRegistration")
-            );
-        }
-        if (!current.hasPendingRevocation()) {
-            invalidateUnreadableIdentityForTokenRotation();
-            return null;
-        }
-        State retained = replacementRetainingPendingRevocation(current);
-        save(retained, false, true);
-        return retained;
     }
 
     private State replacementRetainingPendingRevocation(State current) {
@@ -740,433 +762,455 @@ final class AndroidPushIdentityStorage {
         );
     }
 
-    synchronized State rotateIdentityForPendingRuntimeClear()
+    State rotateIdentityForPendingRuntimeClear()
         throws TokenStorageException {
-        State current = load();
-        if (current == null
-            || !current.hasPendingRevocation()
-            || current.hasServerRegistration()) {
-            return current;
+        synchronized (STATE_TRANSITION) {
+            State current = load();
+            if (current == null
+                || !current.hasPendingRevocation()
+                || current.hasServerRegistration()) {
+                return current;
+            }
+            State retained = replacementRetainingPendingRevocation(current);
+            save(retained);
+            return retained;
         }
-        State retained = replacementRetainingPendingRevocation(current);
-        save(retained);
-        return retained;
     }
 
     /** Cancels only the staging still owned by the validated snapshot. */
-    synchronized boolean cancelPreparedRuntimeRebind(
+    boolean cancelPreparedRuntimeRebind(
         String expectedApiOrigin,
         Snapshot expected
     ) throws TokenStorageException {
-        Snapshot observed = snapshot();
-        State current = observed.state();
-        State previous = expected.state();
-        boolean wasPending = previous != null && previous.hasPendingRebind();
-        boolean isPending = current != null && current.hasPendingRebind();
-        if (!sameSnapshotBinding(expected, observed) || wasPending != isPending) {
-            return false;
-        }
-        if (!isPending) {
+        synchronized (STATE_TRANSITION) {
+            Snapshot observed = snapshot();
+            State current = observed.state();
+            State previous = expected.state();
+            boolean wasPending = previous != null && previous.hasPendingRebind();
+            boolean isPending = current != null && current.hasPendingRebind();
+            if (!sameSnapshotBinding(expected, observed) || wasPending != isPending) {
+                return false;
+            }
+            if (!isPending) {
+                return true;
+            }
+            if (!current.pendingRebindApiOrigin().equals(requireApiOrigin(expectedApiOrigin))) {
+                return false;
+            }
+            save(withoutPendingRebind(current));
             return true;
         }
-        if (!current.pendingRebindApiOrigin().equals(requireApiOrigin(expectedApiOrigin))) {
-            return false;
-        }
-        save(withoutPendingRebind(current));
-        return true;
     }
 
-    synchronized State recordToken(
+    State recordToken(
         String expectedApiOrigin,
         int expectedMetadataRevision,
         String expectedInstallationId,
         String token
     ) throws TokenStorageException {
-        State current = load();
-        String normalizedOrigin = requireApiOrigin(expectedApiOrigin);
-        String normalizedInstallationId = requireInstallationId(
-            expectedInstallationId
-        );
-        if (current == null
-            || !current.apiOrigin().equals(normalizedOrigin)
-            || current.metadataRevision() != expectedMetadataRevision
-            || !current.installationId().equals(normalizedInstallationId)) {
-            return current;
-        }
-        String normalizedToken = normalizeToken(token);
-        if (normalizedToken.equals(current.token())) {
-            return current;
-        }
-        long latestTransitionAt = Math.max(
-            current.tokenReceivedAt(),
-            current.registeredAt
-        );
-        if (latestTransitionAt == Long.MAX_VALUE) {
-            throw new TokenStorageException(
-                "Android push token timestamp cannot advance",
-                new IllegalStateException("tokenReceivedAt")
+        synchronized (STATE_TRANSITION) {
+            State current = load();
+            String normalizedOrigin = requireApiOrigin(expectedApiOrigin);
+            String normalizedInstallationId = requireInstallationId(
+                expectedInstallationId
             );
-        }
+            if (current == null
+                || !current.apiOrigin().equals(normalizedOrigin)
+                || current.metadataRevision() != expectedMetadataRevision
+                || !current.installationId().equals(normalizedInstallationId)) {
+                return current;
+            }
+            String normalizedToken = normalizeToken(token);
+            if (normalizedToken.equals(current.token())) {
+                return current;
+            }
+            long latestTransitionAt = Math.max(
+                current.tokenReceivedAt(),
+                current.registeredAt
+            );
+            if (latestTransitionAt == Long.MAX_VALUE) {
+                throw new TokenStorageException(
+                    "Android push token timestamp cannot advance",
+                    new IllegalStateException("tokenReceivedAt")
+                );
+            }
 
-        State updated = new State(
-            current.apiOrigin(),
-            current.metadataRevision(),
-            current.installationId(),
-            normalizedToken,
-            Math.max(clock.currentTimeMillis(), latestTransitionAt + 1L),
-            current.registeredFingerprint,
-            current.registeredCredentialFingerprint,
-            current.registeredAt,
-            current.pendingRevocationApiOrigin(),
-            current.pendingRevocationInstallationId(),
-            current.pendingRevocationAuthToken(),
-            current.pendingRevocationRequiresAuthenticationLogout(),
-            current.pendingRebindApiOrigin(),
-            current.pendingRebindAuthToken(),
-            current.isReconfigurationRequired()
-        );
-        save(updated, true);
-        return updated;
+            State updated = new State(
+                current.apiOrigin(),
+                current.metadataRevision(),
+                current.installationId(),
+                normalizedToken,
+                Math.max(clock.currentTimeMillis(), latestTransitionAt + 1L),
+                current.registeredFingerprint,
+                current.registeredCredentialFingerprint,
+                current.registeredAt,
+                current.pendingRevocationApiOrigin(),
+                current.pendingRevocationInstallationId(),
+                current.pendingRevocationAuthToken(),
+                current.pendingRevocationRequiresAuthenticationLogout(),
+                current.pendingRebindApiOrigin(),
+                current.pendingRebindAuthToken(),
+                current.isReconfigurationRequired()
+            );
+            save(updated, true);
+            return updated;
+        }
     }
 
-    synchronized State markRegistered(
+    State markRegistered(
         Snapshot expected,
         String registrationFingerprint,
         String credentialFingerprint
     ) throws TokenStorageException {
-        Snapshot currentSnapshot = snapshot();
-        State current = currentSnapshot.state();
-        if (expected == null
-            || !expected.canApplyRegistrationResponseTo(currentSnapshot)
-            || expected.state() == null
-            || expected.state().token() == null) {
-            return null;
-        }
-        String normalizedFingerprint;
-        String normalizedCredentialFingerprint;
-        try {
-            normalizedFingerprint = normalizeRegistrationFingerprint(
-                registrationFingerprint
-            );
-            normalizedCredentialFingerprint = normalizeRegistrationFingerprint(
-                credentialFingerprint
-            );
-        } catch (IllegalArgumentException exception) {
-            throw new TokenStorageException(
-                "Android push registration fingerprint is invalid",
-                exception
-            );
-        }
-        State registered = new State(
-            current.apiOrigin(),
-            current.metadataRevision(),
-            current.installationId(),
-            current.token(),
-            current.tokenReceivedAt(),
-            normalizedFingerprint,
-            normalizedCredentialFingerprint,
-            Math.max(
-                clock.currentTimeMillis(),
-                Math.max(
-                    expected.state().tokenReceivedAt(),
-                    current.registeredAt
-                )
-            ),
-            current.pendingRevocationApiOrigin(),
-            current.pendingRevocationInstallationId(),
-            current.pendingRevocationAuthToken(),
-            current.pendingRevocationRequiresAuthenticationLogout(),
-            current.pendingRebindApiOrigin(),
-            current.pendingRebindAuthToken(),
-            current.isReconfigurationRequired()
-        );
-        save(registered);
-        return registered;
-    }
-
-    synchronized State markReconfigurationRequired(Snapshot expected)
-        throws TokenStorageException {
-        Snapshot currentSnapshot = snapshot();
-        State current = currentSnapshot.state();
-        if (expected == null
-            || !expected.canApplyRegistrationResponseTo(currentSnapshot)) {
-            return null;
-        }
-        if (current.isReconfigurationRequired()) {
-            return current;
-        }
-        State rejected = new State(
-            current.apiOrigin(),
-            current.metadataRevision(),
-            current.installationId(),
-            current.token(),
-            current.tokenReceivedAt(),
-            current.registeredFingerprint,
-            current.registeredCredentialFingerprint,
-            current.registeredAt,
-            current.pendingRevocationApiOrigin(),
-            current.pendingRevocationInstallationId(),
-            current.pendingRevocationAuthToken(),
-            current.pendingRevocationRequiresAuthenticationLogout(),
-            current.pendingRebindApiOrigin(),
-            current.pendingRebindAuthToken(),
-            true
-        );
-        save(rejected);
-        return rejected;
-    }
-
-    synchronized State clearRegistrationAuthority() throws TokenStorageException {
-        State current = load();
-        if (current == null) {
-            return current;
-        }
-        State cleared = new State(
-            current.apiOrigin(),
-            current.metadataRevision(),
-            current.installationId(),
-            current.token(),
-            current.tokenReceivedAt(),
-            null,
-            null,
-            0,
-            null,
-            null,
-            null,
-            false,
-            null,
-            null,
-            current.isReconfigurationRequired()
-        );
-        save(cleared);
-        return cleared;
-    }
-
-    synchronized State clearPendingRevocation(
-        String expectedApiOrigin,
-        String expectedInstallationId,
-        String expectedAuthToken
-    ) throws TokenStorageException {
-        State current = load();
-        if (current == null
-            || !current.hasPendingRevocation(
-                expectedApiOrigin,
-                expectedInstallationId,
-                expectedAuthToken
-            )) {
-            return current;
-        }
-        State cleared = new State(
-            current.apiOrigin(),
-            current.metadataRevision(),
-            current.installationId(),
-            current.token(),
-            current.tokenReceivedAt(),
-            current.registeredFingerprint,
-            current.registeredCredentialFingerprint,
-            current.registeredAt,
-            null,
-            null,
-            null,
-            false,
-            current.pendingRebindApiOrigin(),
-            current.pendingRebindAuthToken(),
-            current.isReconfigurationRequired()
-        );
-        save(cleared);
-        return cleared;
-    }
-
-    synchronized boolean markPendingRevocationAuthorityRejected(
-        String expectedApiOrigin,
-        String expectedInstallationId,
-        String expectedAuthToken
-    ) throws TokenStorageException {
-        State current = load();
-        if (current == null
-            || !current.hasPendingRevocation(
-                expectedApiOrigin,
-                expectedInstallationId,
-                expectedAuthToken
-            )) {
-            return false;
-        }
-        boolean rejectedPreparedRebind = current.hasPendingRebind()
-            && expectedAuthToken.equals(current.pendingRebindAuthToken());
-        State cleared = new State(
-            current.apiOrigin(),
-            current.metadataRevision(),
-            current.installationId(),
-            current.token(),
-            current.tokenReceivedAt(),
-            current.registeredFingerprint,
-            current.registeredCredentialFingerprint,
-            current.registeredAt,
-            null,
-            null,
-            null,
-            false,
-            rejectedPreparedRebind ? null : current.pendingRebindApiOrigin(),
-            rejectedPreparedRebind ? null : current.pendingRebindAuthToken(),
-            current.isReconfigurationRequired()
-        );
-        save(cleared);
-        return true;
-    }
-
-    synchronized State load() throws TokenStorageException {
-        try {
-            String ciphertext = preferences.getString(STATE_CIPHERTEXT_KEY, null);
-            String initializationVector = preferences.getString(STATE_IV_KEY, null);
-            if (ciphertext == null && initializationVector == null) {
+        synchronized (STATE_TRANSITION) {
+            Snapshot currentSnapshot = snapshot();
+            State current = currentSnapshot.state();
+            if (expected == null
+                || !expected.canApplyRegistrationResponseTo(currentSnapshot)
+                || expected.state() == null
+                || expected.state().token() == null) {
                 return null;
             }
-            if (ciphertext == null || initializationVector == null) {
-                throw new JSONException("Incomplete Android push identity state");
-            }
-            String plaintext = cipher.decrypt(
-                new EncryptedTokenPayload(ciphertext, initializationVector)
-            );
-            JSONObject json = new JSONObject(plaintext);
-            if (requirePositiveInteger(json, "schemaVersion")
-                != STATE_SCHEMA_VERSION) {
-                throw new JSONException("Unsupported Android push identity schema");
-            }
-            String apiOrigin = requireApiOrigin(json.getString("apiOrigin"));
-            int metadataRevision = requirePositiveInteger(
-                json,
-                "metadataRevision"
-            );
-            String installationId = json.getString("installationId").trim();
-            if (!isUuid(installationId)) {
-                throw new JSONException("Invalid Android push identity state");
-            }
-            long tokenReceivedAt = requireNonNegativeLong(
-                json,
-                "tokenReceivedAt"
-            );
-            long registeredAt = requireNonNegativeLong(json, "registeredAt");
-            String token = json.has("token") ? normalizeToken(json.getString("token")) : null;
-            String registeredFingerprint = json.has("registeredFingerprint")
-                ? json.getString("registeredFingerprint").trim()
-                : null;
-            if (registeredFingerprint != null
-                && !registeredFingerprint.matches("[0-9a-f]{64}")) {
-                throw new JSONException("Invalid Android push registration fingerprint");
-            }
-            String registeredCredentialFingerprint = json.has(
-                "registeredCredentialFingerprint"
-            )
-                ? json.getString("registeredCredentialFingerprint").trim()
-                : null;
-            if (registeredCredentialFingerprint != null
-                && !registeredCredentialFingerprint.matches("[0-9a-f]{64}")) {
-                throw new JSONException(
-                    "Invalid Android push registration credential fingerprint"
+            String normalizedFingerprint;
+            String normalizedCredentialFingerprint;
+            try {
+                normalizedFingerprint = normalizeRegistrationFingerprint(
+                    registrationFingerprint
+                );
+                normalizedCredentialFingerprint = normalizeRegistrationFingerprint(
+                    credentialFingerprint
+                );
+            } catch (IllegalArgumentException exception) {
+                throw new TokenStorageException(
+                    "Android push registration fingerprint is invalid",
+                    exception
                 );
             }
-            if ((registeredFingerprint == null
-                    && (registeredCredentialFingerprint != null
-                        || registeredAt != 0))
-                || (registeredFingerprint != null
-                    && (registeredAt == 0 || token == null))) {
-                throw new JSONException(
-                    "Inconsistent Android push registration metadata"
-                );
+            State registered = new State(
+                current.apiOrigin(),
+                current.metadataRevision(),
+                current.installationId(),
+                current.token(),
+                current.tokenReceivedAt(),
+                normalizedFingerprint,
+                normalizedCredentialFingerprint,
+                Math.max(
+                    clock.currentTimeMillis(),
+                    Math.max(
+                        expected.state().tokenReceivedAt(),
+                        current.registeredAt
+                    )
+                ),
+                current.pendingRevocationApiOrigin(),
+                current.pendingRevocationInstallationId(),
+                current.pendingRevocationAuthToken(),
+                current.pendingRevocationRequiresAuthenticationLogout(),
+                current.pendingRebindApiOrigin(),
+                current.pendingRebindAuthToken(),
+                current.isReconfigurationRequired()
+            );
+            save(registered);
+            return registered;
+        }
+    }
+
+    State markReconfigurationRequired(Snapshot expected)
+        throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            Snapshot currentSnapshot = snapshot();
+            State current = currentSnapshot.state();
+            if (expected == null
+                || !expected.canApplyRegistrationResponseTo(currentSnapshot)) {
+                return null;
             }
-            String pendingRevocationApiOrigin = json.has(
-                "pendingRevocationApiOrigin"
-            )
-                ? requireApiOrigin(json.getString("pendingRevocationApiOrigin"))
-                : null;
-            String pendingRevocationInstallationId = json.has(
-                "pendingRevocationInstallationId"
-            )
-                ? json.getString("pendingRevocationInstallationId").trim()
-                : null;
-            String pendingRevocationAuthToken = json.has(
-                "pendingRevocationAuthToken"
-            )
-                ? normalizePendingAuthToken(
-                    json.getString("pendingRevocationAuthToken")
-                )
-                : null;
-            boolean pendingRevocationRequiresAuthenticationLogout =
-                optionalBoolean(
+            if (current.isReconfigurationRequired()) {
+                return current;
+            }
+            State rejected = new State(
+                current.apiOrigin(),
+                current.metadataRevision(),
+                current.installationId(),
+                current.token(),
+                current.tokenReceivedAt(),
+                current.registeredFingerprint,
+                current.registeredCredentialFingerprint,
+                current.registeredAt,
+                current.pendingRevocationApiOrigin(),
+                current.pendingRevocationInstallationId(),
+                current.pendingRevocationAuthToken(),
+                current.pendingRevocationRequiresAuthenticationLogout(),
+                current.pendingRebindApiOrigin(),
+                current.pendingRebindAuthToken(),
+                true
+            );
+            save(rejected);
+            return rejected;
+        }
+    }
+
+    State clearRegistrationAuthority() throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            State current = load();
+            if (current == null) {
+                return current;
+            }
+            State cleared = new State(
+                current.apiOrigin(),
+                current.metadataRevision(),
+                current.installationId(),
+                current.token(),
+                current.tokenReceivedAt(),
+                null,
+                null,
+                0,
+                null,
+                null,
+                null,
+                false,
+                null,
+                null,
+                current.isReconfigurationRequired()
+            );
+            save(cleared);
+            return cleared;
+        }
+    }
+
+    State clearPendingRevocation(
+        String expectedApiOrigin,
+        String expectedInstallationId,
+        String expectedAuthToken
+    ) throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            State current = load();
+            if (current == null
+                || !current.hasPendingRevocation(
+                    expectedApiOrigin,
+                    expectedInstallationId,
+                    expectedAuthToken
+                )) {
+                return current;
+            }
+            State cleared = new State(
+                current.apiOrigin(),
+                current.metadataRevision(),
+                current.installationId(),
+                current.token(),
+                current.tokenReceivedAt(),
+                current.registeredFingerprint,
+                current.registeredCredentialFingerprint,
+                current.registeredAt,
+                null,
+                null,
+                null,
+                false,
+                current.pendingRebindApiOrigin(),
+                current.pendingRebindAuthToken(),
+                current.isReconfigurationRequired()
+            );
+            save(cleared);
+            return cleared;
+        }
+    }
+
+    boolean markPendingRevocationAuthorityRejected(
+        String expectedApiOrigin,
+        String expectedInstallationId,
+        String expectedAuthToken
+    ) throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            State current = load();
+            if (current == null
+                || !current.hasPendingRevocation(
+                    expectedApiOrigin,
+                    expectedInstallationId,
+                    expectedAuthToken
+                )) {
+                return false;
+            }
+            boolean rejectedPreparedRebind = current.hasPendingRebind()
+                && expectedAuthToken.equals(current.pendingRebindAuthToken());
+            State cleared = new State(
+                current.apiOrigin(),
+                current.metadataRevision(),
+                current.installationId(),
+                current.token(),
+                current.tokenReceivedAt(),
+                current.registeredFingerprint,
+                current.registeredCredentialFingerprint,
+                current.registeredAt,
+                null,
+                null,
+                null,
+                false,
+                rejectedPreparedRebind ? null : current.pendingRebindApiOrigin(),
+                rejectedPreparedRebind ? null : current.pendingRebindAuthToken(),
+                current.isReconfigurationRequired()
+            );
+            save(cleared);
+            return true;
+        }
+    }
+
+    State load() throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            try {
+                String ciphertext = preferences.getString(STATE_CIPHERTEXT_KEY, null);
+                String initializationVector = preferences.getString(STATE_IV_KEY, null);
+                if (ciphertext == null && initializationVector == null) {
+                    return null;
+                }
+                if (ciphertext == null || initializationVector == null) {
+                    throw new JSONException("Incomplete Android push identity state");
+                }
+                String plaintext = cipher.decrypt(
+                    new EncryptedTokenPayload(ciphertext, initializationVector)
+                );
+                JSONObject json = new JSONObject(plaintext);
+                if (requirePositiveInteger(json, "schemaVersion")
+                    != STATE_SCHEMA_VERSION) {
+                    throw new JSONException("Unsupported Android push identity schema");
+                }
+                String apiOrigin = requireApiOrigin(json.getString("apiOrigin"));
+                int metadataRevision = requirePositiveInteger(
                     json,
-                    "pendingRevocationRequiresAuthenticationLogout",
+                    "metadataRevision"
+                );
+                String installationId = json.getString("installationId").trim();
+                if (!isUuid(installationId)) {
+                    throw new JSONException("Invalid Android push identity state");
+                }
+                long tokenReceivedAt = requireNonNegativeLong(
+                    json,
+                    "tokenReceivedAt"
+                );
+                long registeredAt = requireNonNegativeLong(json, "registeredAt");
+                String token = json.has("token") ? normalizeToken(json.getString("token")) : null;
+                String registeredFingerprint = json.has("registeredFingerprint")
+                    ? json.getString("registeredFingerprint").trim()
+                    : null;
+                if (registeredFingerprint != null
+                    && !registeredFingerprint.matches("[0-9a-f]{64}")) {
+                    throw new JSONException("Invalid Android push registration fingerprint");
+                }
+                String registeredCredentialFingerprint = json.has(
+                    "registeredCredentialFingerprint"
+                )
+                    ? json.getString("registeredCredentialFingerprint").trim()
+                    : null;
+                if (registeredCredentialFingerprint != null
+                    && !registeredCredentialFingerprint.matches("[0-9a-f]{64}")) {
+                    throw new JSONException(
+                        "Invalid Android push registration credential fingerprint"
+                    );
+                }
+                if ((registeredFingerprint == null
+                        && (registeredCredentialFingerprint != null
+                            || registeredAt != 0))
+                    || (registeredFingerprint != null
+                        && (registeredAt == 0 || token == null))) {
+                    throw new JSONException(
+                        "Inconsistent Android push registration metadata"
+                    );
+                }
+                String pendingRevocationApiOrigin = json.has(
+                    "pendingRevocationApiOrigin"
+                )
+                    ? requireApiOrigin(json.getString("pendingRevocationApiOrigin"))
+                    : null;
+                String pendingRevocationInstallationId = json.has(
+                    "pendingRevocationInstallationId"
+                )
+                    ? json.getString("pendingRevocationInstallationId").trim()
+                    : null;
+                String pendingRevocationAuthToken = json.has(
+                    "pendingRevocationAuthToken"
+                )
+                    ? normalizePendingAuthToken(
+                        json.getString("pendingRevocationAuthToken")
+                    )
+                    : null;
+                boolean pendingRevocationRequiresAuthenticationLogout =
+                    optionalBoolean(
+                        json,
+                        "pendingRevocationRequiresAuthenticationLogout",
+                        false
+                    );
+                String pendingRebindApiOrigin = json.has("pendingRebindApiOrigin")
+                    ? requireApiOrigin(json.getString("pendingRebindApiOrigin"))
+                    : null;
+                String pendingRebindAuthToken = json.has("pendingRebindAuthToken")
+                    ? normalizePendingAuthToken(json.getString("pendingRebindAuthToken"))
+                    : null;
+                boolean reconfigurationRequired = optionalBoolean(
+                    json,
+                    "reconfigurationRequired",
                     false
                 );
-            String pendingRebindApiOrigin = json.has("pendingRebindApiOrigin")
-                ? requireApiOrigin(json.getString("pendingRebindApiOrigin"))
-                : null;
-            String pendingRebindAuthToken = json.has("pendingRebindAuthToken")
-                ? normalizePendingAuthToken(json.getString("pendingRebindAuthToken"))
-                : null;
-            boolean reconfigurationRequired = optionalBoolean(
-                json,
-                "reconfigurationRequired",
-                false
-            );
-            if ((pendingRevocationApiOrigin == null)
-                    != (pendingRevocationInstallationId == null)
-                || (pendingRevocationInstallationId != null
-                    && !isUuid(pendingRevocationInstallationId))
-                || (pendingRevocationAuthToken != null
-                    && pendingRevocationApiOrigin == null)
-                || (pendingRevocationApiOrigin != null
-                    && pendingRevocationAuthToken == null)
-                || (pendingRevocationRequiresAuthenticationLogout
-                    && pendingRevocationAuthToken == null)
-                || (pendingRebindAuthToken != null
-                    && pendingRebindApiOrigin == null)
-                || (pendingRebindApiOrigin != null
-                    && pendingRebindAuthToken == null)) {
-                throw new JSONException("Invalid pending Android push revocation");
+                if ((pendingRevocationApiOrigin == null)
+                        != (pendingRevocationInstallationId == null)
+                    || (pendingRevocationInstallationId != null
+                        && !isUuid(pendingRevocationInstallationId))
+                    || (pendingRevocationAuthToken != null
+                        && pendingRevocationApiOrigin == null)
+                    || (pendingRevocationApiOrigin != null
+                        && pendingRevocationAuthToken == null)
+                    || (pendingRevocationRequiresAuthenticationLogout
+                        && pendingRevocationAuthToken == null)
+                    || (pendingRebindAuthToken != null
+                        && pendingRebindApiOrigin == null)
+                    || (pendingRebindApiOrigin != null
+                        && pendingRebindAuthToken == null)) {
+                    throw new JSONException("Invalid pending Android push revocation");
+                }
+                return new State(
+                    apiOrigin,
+                    metadataRevision,
+                    installationId,
+                    token,
+                    tokenReceivedAt,
+                    registeredFingerprint,
+                    registeredCredentialFingerprint,
+                    registeredAt,
+                    pendingRevocationApiOrigin,
+                    pendingRevocationInstallationId,
+                    pendingRevocationAuthToken,
+                    pendingRevocationRequiresAuthenticationLogout,
+                    pendingRebindApiOrigin,
+                    pendingRebindAuthToken,
+                    reconfigurationRequired
+                );
+            } catch (JSONException | IllegalArgumentException | ClassCastException exception) {
+                invalidateUnreadableIdentityForTokenRotation();
+                throw new TokenStorageException(
+                    "Failed to decode Android push identity",
+                    exception
+                );
+            } catch (TokenStorageException exception) {
+                invalidateUnreadableIdentityForTokenRotation();
+                throw exception;
             }
-            return new State(
-                apiOrigin,
-                metadataRevision,
-                installationId,
-                token,
-                tokenReceivedAt,
-                registeredFingerprint,
-                registeredCredentialFingerprint,
-                registeredAt,
-                pendingRevocationApiOrigin,
-                pendingRevocationInstallationId,
-                pendingRevocationAuthToken,
-                pendingRevocationRequiresAuthenticationLogout,
-                pendingRebindApiOrigin,
-                pendingRebindAuthToken,
-                reconfigurationRequired
-            );
-        } catch (JSONException | IllegalArgumentException | ClassCastException exception) {
-            invalidateUnreadableIdentityForTokenRotation();
-            throw new TokenStorageException(
-                "Failed to decode Android push identity",
-                exception
-            );
-        } catch (TokenStorageException exception) {
-            invalidateUnreadableIdentityForTokenRotation();
-            throw exception;
         }
     }
 
-    synchronized boolean requiresTokenRotation() throws TokenStorageException {
-        try {
-            return preferences.getBoolean(TOKEN_ROTATION_REQUIRED_KEY, false);
-        } catch (ClassCastException exception) {
-            invalidateUnreadableIdentityForTokenRotation();
-            throw new TokenStorageException(
-                "Failed to decode Android push token rotation requirement",
-                exception
-            );
+    boolean requiresTokenRotation() throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            try {
+                return preferences.getBoolean(TOKEN_ROTATION_REQUIRED_KEY, false);
+            } catch (ClassCastException exception) {
+                invalidateUnreadableIdentityForTokenRotation();
+                throw new TokenStorageException(
+                    "Failed to decode Android push token rotation requirement",
+                    exception
+                );
+            }
         }
     }
 
-    synchronized Snapshot snapshot() throws TokenStorageException {
-        return new Snapshot(load(), requiresTokenRotation(), rebindGeneration());
+    Snapshot snapshot() throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            return new Snapshot(load(), requiresTokenRotation(), rebindGeneration());
+        }
     }
 
     private long rebindGeneration() {
@@ -1177,57 +1221,63 @@ final class AndroidPushIdentityStorage {
         }
     }
 
-    synchronized void clear() throws TokenStorageException {
-        if (!preferences.edit()
-            .remove(STATE_CIPHERTEXT_KEY)
-            .remove(STATE_IV_KEY)
-            .remove(TOKEN_ROTATION_REQUIRED_KEY)
-            .putLong(REBIND_GENERATION_KEY, rebindGeneration() + 1L)
-            .commit()) {
-            throw new TokenStorageException(
-                "Failed to clear Android push identity",
-                new IllegalStateException("SharedPreferences commit failed")
-            );
-        }
-    }
-
-    synchronized void restore(State state) throws TokenStorageException {
-        if (state == null) {
-            clear();
-            return;
-        }
-        save(state);
-    }
-
-    synchronized void restore(Snapshot snapshot) throws TokenStorageException {
-        if (snapshot == null) {
-            throw new TokenStorageException(
-                "Android push identity snapshot is unavailable",
-                new IllegalArgumentException("snapshot")
-            );
-        }
-        if (snapshot.state == null) {
-            SharedPreferences.Editor editor = preferences.edit()
+    void clear() throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            if (!preferences.edit()
                 .remove(STATE_CIPHERTEXT_KEY)
-                .remove(STATE_IV_KEY);
-            if (snapshot.tokenRotationRequired) {
-                editor.putBoolean(TOKEN_ROTATION_REQUIRED_KEY, true);
-            } else {
-                editor.remove(TOKEN_ROTATION_REQUIRED_KEY);
-            }
-            if (!editor.commit()) {
+                .remove(STATE_IV_KEY)
+                .remove(TOKEN_ROTATION_REQUIRED_KEY)
+                .putLong(REBIND_GENERATION_KEY, rebindGeneration() + 1L)
+                .commit()) {
                 throw new TokenStorageException(
-                    "Failed to restore Android push identity",
+                    "Failed to clear Android push identity",
                     new IllegalStateException("SharedPreferences commit failed")
                 );
             }
-            return;
         }
-        save(
-            snapshot.state,
-            !snapshot.tokenRotationRequired,
-            snapshot.tokenRotationRequired
-        );
+    }
+
+    void restore(State state) throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            if (state == null) {
+                clear();
+                return;
+            }
+            save(state);
+        }
+    }
+
+    void restore(Snapshot snapshot) throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            if (snapshot == null) {
+                throw new TokenStorageException(
+                    "Android push identity snapshot is unavailable",
+                    new IllegalArgumentException("snapshot")
+                );
+            }
+            if (snapshot.state == null) {
+                SharedPreferences.Editor editor = preferences.edit()
+                    .remove(STATE_CIPHERTEXT_KEY)
+                    .remove(STATE_IV_KEY);
+                if (snapshot.tokenRotationRequired) {
+                    editor.putBoolean(TOKEN_ROTATION_REQUIRED_KEY, true);
+                } else {
+                    editor.remove(TOKEN_ROTATION_REQUIRED_KEY);
+                }
+                if (!editor.commit()) {
+                    throw new TokenStorageException(
+                        "Failed to restore Android push identity",
+                        new IllegalStateException("SharedPreferences commit failed")
+                    );
+                }
+                return;
+            }
+            save(
+                snapshot.state,
+                !snapshot.tokenRotationRequired,
+                snapshot.tokenRotationRequired
+            );
+        }
     }
 
     private void save(State state) throws TokenStorageException {
@@ -1280,9 +1330,11 @@ final class AndroidPushIdentityStorage {
         }
     }
 
-    synchronized void invalidateIdentityForTokenRotation()
+    void invalidateIdentityForTokenRotation()
         throws TokenStorageException {
-        invalidateCurrentIdentityForTokenRotation();
+        synchronized (STATE_TRANSITION) {
+            invalidateCurrentIdentityForTokenRotation();
+        }
     }
 
     private void invalidateUnreadableIdentityForTokenRotation()
