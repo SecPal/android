@@ -305,6 +305,7 @@ final class AndroidPushIdentityStorage {
 
     private final SharedPreferences preferences;
     private final TokenCipher cipher;
+    private final NativeAuthSessionReleaseJournal authReleases;
     private final InstallationIdFactory installationIdFactory;
     private final Clock clock;
     private final Object registrationTransition = new Object();
@@ -312,14 +313,22 @@ final class AndroidPushIdentityStorage {
     private Object localRebindOwner;
 
     AndroidPushIdentityStorage(Context context) {
+        this(context.getApplicationContext().getSharedPreferences(
+            PREFERENCES_NAME,
+            Context.MODE_PRIVATE
+        ));
+    }
+
+    private AndroidPushIdentityStorage(SharedPreferences preferences) {
         this(
-            context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE),
+            preferences,
             new KeystoreTokenCipher(
                 "secpal_android_push_identity",
                 "Android push identity"
             ),
             () -> UUID.randomUUID().toString(),
-            System::currentTimeMillis
+            System::currentTimeMillis,
+            new NativeAuthSessionReleaseJournal(preferences)
         );
     }
 
@@ -329,8 +338,20 @@ final class AndroidPushIdentityStorage {
         InstallationIdFactory installationIdFactory,
         Clock clock
     ) {
+        this(preferences, cipher, installationIdFactory, clock,
+            new NativeAuthSessionReleaseJournal(preferences, cipher));
+    }
+
+    private AndroidPushIdentityStorage(
+        SharedPreferences preferences,
+        TokenCipher cipher,
+        InstallationIdFactory installationIdFactory,
+        Clock clock,
+        NativeAuthSessionReleaseJournal authReleases
+    ) {
         this.preferences = preferences;
         this.cipher = cipher;
+        this.authReleases = authReleases;
         this.installationIdFactory = installationIdFactory;
         this.clock = clock;
     }
@@ -1008,7 +1029,7 @@ final class AndroidPushIdentityStorage {
                 current.pendingRebindAuthToken(),
                 current.isReconfigurationRequired()
             );
-            save(cleared);
+            save(cleared, false, false, null, current);
             return cleared;
         }
     }
@@ -1047,7 +1068,7 @@ final class AndroidPushIdentityStorage {
                 rejectedPreparedRebind ? null : current.pendingRebindAuthToken(),
                 current.isReconfigurationRequired()
             );
-            save(cleared);
+            save(cleared, false, false, null, current);
             return true;
         }
     }
@@ -1303,11 +1324,29 @@ final class AndroidPushIdentityStorage {
         boolean requireTokenRotation,
         Long stagedGeneration
     ) throws TokenStorageException {
+        save(state, completeTokenRotation, requireTokenRotation, stagedGeneration, null);
+    }
+
+    private void save(
+        State state,
+        boolean completeTokenRotation,
+        boolean requireTokenRotation,
+        Long stagedGeneration,
+        State completedRevocation
+    ) throws TokenStorageException {
         try {
             EncryptedTokenPayload encrypted = cipher.encrypt(state.toJson().toString());
             SharedPreferences.Editor editor = preferences.edit()
                 .putString(STATE_CIPHERTEXT_KEY, encrypted.getCiphertext())
                 .putString(STATE_IV_KEY, encrypted.getInitializationVector());
+            if (completedRevocation != null
+                && completedRevocation.pendingRevocationRequiresAuthenticationLogout()) {
+                authReleases.append(
+                    editor,
+                    completedRevocation.pendingRevocationApiOrigin(),
+                    completedRevocation.pendingRevocationAuthToken()
+                );
+            }
             if (stagedGeneration != null) {
                 editor.putLong(REBIND_GENERATION_KEY, stagedGeneration);
             }
