@@ -290,7 +290,7 @@ cleanup() {
   return "$failed"
 }
 
-if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   case "${1:-}" in
     start) start ;;
     assert-tokens) assert_tokens "${2:?}" ;;

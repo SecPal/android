@@ -4,15 +4,38 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-const script = resolve(
-  import.meta.dirname,
-  "../scripts/android-smoke-fixture.bash"
+const fixtureSource = readFileSync(
+  resolve(import.meta.dirname, "../scripts/android-smoke-fixture.bash"),
+  "utf8"
 );
+const verifySource = `
+case "$1" in
+  tls)
+    prepare_tls_identity
+    test ! -e "$state/ca.key"
+    openssl verify -x509_strict -purpose sslserver -verify_ip 10.0.2.2 \\
+      -CAfile "$state/ca.pem" "$state/https.pem"
+    if openssl verify -x509_strict -purpose sslserver -verify_ip 127.0.0.1 \\
+        -CAfile "$state/ca.pem" "$state/https.pem"; then
+      exit 1
+    fi
+    ;;
+  cors) require_browser_origin https://app.secpal.dev ;;
+  bootstrap) require_android_bootstrap ;;
+  *) exit 2 ;;
+esac
+`;
 
 describe("disposable Android API fixture admission", () => {
   let temporary: string;
@@ -26,16 +49,17 @@ describe("disposable Android API fixture admission", () => {
 
   afterEach(() => rmSync(temporary, { recursive: true, force: true }));
 
-  function run(verification: string) {
+  function run(verification: "tls" | "cors" | "bootstrap") {
     const result = spawnSync(
       "bash",
-      ["-c", `source "$1"\n${verification}`, "fixture-test", script],
+      ["--noprofile", "--norc", "-p", "-s", "--", verification],
       {
         env: {
-          ...process.env,
+          PATH: process.env.PATH,
           RUNNER_TEMP: temporary,
           SMOKE_STEP_FILE: join(temporary, "stage"),
         },
+        input: fixtureSource + verifySource,
         encoding: "utf8",
         timeout: 5000,
       }
@@ -45,18 +69,7 @@ describe("disposable Android API fixture admission", () => {
   }
 
   it("generates a valid HTTPS server chain for the exact emulator address", () => {
-    expect(
-      run(`
-      prepare_tls_identity
-      test ! -e "$state/ca.key"
-      openssl verify -x509_strict -purpose sslserver -verify_ip 10.0.2.2 \\
-        -CAfile "$state/ca.pem" "$state/https.pem"
-      if openssl verify -x509_strict -purpose sslserver -verify_ip 127.0.0.1 \\
-          -CAfile "$state/ca.pem" "$state/https.pem"; then
-        exit 1
-      fi
-    `)
-    ).toBe(0);
+    expect(run("tls")).toBe(0);
   });
 
   it("recognizes one exact origin in real HTTP header syntax", () => {
@@ -71,9 +84,7 @@ describe("disposable Android API fixture admission", () => {
         join(state, "headers"),
         `HTTP/1.1 204 No Content\r\n${headers}\r\n`
       );
-      expect(run("require_browser_origin https://app.secpal.dev")).toBe(
-        expected
-      );
+      expect(run("cors")).toBe(expected);
     }
   });
 
@@ -91,7 +102,7 @@ describe("disposable Android API fixture admission", () => {
       [{ ...response, client_platform: "browser" }, 1],
     ] as const) {
       writeFileSync(join(state, "body"), JSON.stringify({ data }));
-      expect(run("require_android_bootstrap")).toBe(expected);
+      expect(run("bootstrap")).toBe(expected);
     }
   });
 });
