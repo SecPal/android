@@ -123,7 +123,8 @@ public class NativeAuthHttpClientTest {
             {"authorization":{"context":{
               "membership_id":"0193c0c4-9c00-7000-8000-000000000001",
               "checked_at":"2026-12-01T09:59:45Z","expires_at":"2026-12-01T10:00:15Z"
-            },"collections":{"customers":"scoped"},"targetless_actions":[],"administration":{"read":"none"}}}
+            },"collections":{"customers":"scoped","sites":"none","employees":"none","establishments":"none","activity_logs":"none"},
+            "targetless_actions":[],"administration":{"read":"none","assign_permission":"none","assign_role":"none","assign_scope":"none","revoke":"none"}}}
             """);
         var permission = NativeAuthHttpClient.parseMembershipAuthorization(wire, selected, false, now);
         assertEquals("scoped", permission.getJSONObject("authorization").getJSONObject("collections").getString("customers"));
@@ -134,6 +135,47 @@ public class NativeAuthHttpClientTest {
         ).isNull("authorization"));
         wire.getJSONObject("authorization").put("token", "do-not-export");
         assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipAuthorization(wire, selected, false, now));
+    }
+
+    @Test
+    public void membershipProjectionDiscardsOverlongLeases() throws Exception {
+        var wire = new JSONObject("""
+            {"authorization":{"context":{
+              "membership_id":"0193c0c4-9c00-7000-8000-000000000001",
+              "checked_at":"2026-12-01T10:00:00Z","expires_at":"2026-12-01T10:00:31Z"
+            },"actions":["customers.delete"]}}
+            """);
+        long now = java.time.Instant.parse("2026-12-01T10:00:00Z").toEpochMilli();
+        assertTrue(NativeAuthHttpClient.parseMembershipAuthorization(
+            wire, "0193c0c4-9c00-7000-8000-000000000001", true, now
+        ).isNull("authorization"));
+    }
+
+    @Test
+    public void membershipProjectionRejectsIncompleteCoverageAndUndeclaredActions() throws Exception {
+        var wire = new JSONObject("""
+            {"authorization":{"context":{
+              "membership_id":"0193c0c4-9c00-7000-8000-000000000001",
+              "checked_at":"2026-12-01T10:00:00Z","expires_at":"2026-12-01T10:00:30Z"
+            },"collections":{"customers":"scoped"},"targetless_actions":[],
+            "administration":{"read":"none","assign_permission":"none","assign_role":"none","assign_scope":"none","revoke":"none"}}}
+            """);
+        String member = "0193c0c4-9c00-7000-8000-000000000001";
+        long now = java.time.Instant.parse("2026-12-01T10:00:00Z").toEpochMilli();
+        assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipAuthorization(wire, member, false, now));
+        JSONObject authorization = wire.getJSONObject("authorization");
+        authorization.getJSONObject("collections")
+            .put("sites", "none").put("employees", "none").put("establishments", "none").put("activity_logs", "none");
+        authorization.getJSONObject("administration").remove("assign_scope");
+        assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipAuthorization(wire, member, false, now));
+        authorization.getJSONObject("administration").put("assign_scope", "none");
+        authorization.getJSONArray("targetless_actions").put("customers.delete");
+        assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipAuthorization(wire, member, false, now));
+        authorization.remove("collections");
+        authorization.remove("administration");
+        authorization.remove("targetless_actions");
+        authorization.put("actions", new org.json.JSONArray().put("sites.update").put("sites.update"));
+        assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipAuthorization(wire, member, true, now));
     }
 
     @Test

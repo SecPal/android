@@ -40,6 +40,20 @@ import java.util.regex.Pattern;
 
 class NativeAuthHttpClient {
     private static final String MEMBERSHIP_UI_AUTHORIZATION = "/v1/auth/membership-context/ui-authorization";
+    private static final long MEMBERSHIP_PROJECTION_MAX_LEASE_MILLIS = TimeUnit.SECONDS.toMillis(30);
+    private static final Set<String> MEMBERSHIP_COLLECTIONS = Set.of(
+        "customers", "sites", "employees", "establishments", "activity_logs"
+    );
+    private static final Set<String> MEMBERSHIP_ADMINISTRATION = Set.of(
+        "read", "assign_permission", "assign_role", "assign_scope", "revoke"
+    );
+    private static final Set<String> MEMBERSHIP_TARGETLESS_ACTIONS = Set.of(
+        "customers.create", "sites.create", "employees.create", "memberships.invite"
+    );
+    private static final Set<String> MEMBERSHIP_RESOURCE_ACTIONS = Set.of(
+        "customers.transactional_edit", "customers.delete", "sites.update", "sites.delete",
+        "employees.update", "employees.delete", "onboarding.confirm"
+    );
     static final int CONNECT_TIMEOUT_MILLIS = 15_000;
     static final int READ_TIMEOUT_MILLIS = 15_000;
     static final int WRITE_TIMEOUT_MILLIS = 15_000;
@@ -776,32 +790,34 @@ class NativeAuthHttpClient {
         long checked = membershipTimestamp(context.get("checked_at"));
         long expiry = membershipTimestamp(context.get("expires_at"));
         if (context.length() != 3 || !selected.equals(membershipUuid(context.get("membership_id")))
-            || expiry <= checked || expiry <= now) {
+            || expiry <= checked || expiry <= now || expiry - checked > MEMBERSHIP_PROJECTION_MAX_LEASE_MILLIS) {
             return unavailableMembershipAuthorization();
         }
         if (authorization.length() != (resource ? 2 : 4)) {
             throw new JSONException("Invalid Android membership authorization fields");
         }
         if (!resource) {
-            validateScopeCoverage(authorization.getJSONObject("collections"));
-            validateScopeCoverage(authorization.getJSONObject("administration"));
+            validateScopeCoverage(authorization.getJSONObject("collections"), MEMBERSHIP_COLLECTIONS);
+            validateScopeCoverage(authorization.getJSONObject("administration"), MEMBERSHIP_ADMINISTRATION);
         }
         JSONArray actions = authorization.getJSONArray(resource ? "actions" : "targetless_actions");
+        Set<String> allowedActions = resource ? MEMBERSHIP_RESOURCE_ACTIONS : MEMBERSHIP_TARGETLESS_ACTIONS;
+        Set<String> seen = new HashSet<>();
         for (int index = 0; index < actions.length(); index++) {
-            if (!(actions.get(index) instanceof String name) || !name.matches("[a-z_]+(?:\\.[a-z_]+)+")) {
+            if (!(actions.get(index) instanceof String name) || !allowedActions.contains(name) || !seen.add(name)) {
                 throw new JSONException("Invalid Android membership authorization action");
             }
         }
         return JSObject.fromJSONObject(response);
     }
 
-    private static void validateScopeCoverage(JSONObject coverage) throws JSONException {
-        var keys = coverage.keys();
-        while (keys.hasNext()) {
-            String key = keys.next();
-            Object value = coverage.get(key);
-            if (!key.matches("[a-z_]+")
-                || !("none".equals(value) || "scoped".equals(value) || "tenant".equals(value))) {
+    private static void validateScopeCoverage(JSONObject coverage, Set<String> requiredKeys) throws JSONException {
+        if (coverage.length() != requiredKeys.size()) {
+            throw new JSONException("Invalid Android membership authorization coverage");
+        }
+        for (String key : requiredKeys) {
+            Object value = coverage.opt(key);
+            if (!("none".equals(value) || "scoped".equals(value) || "tenant".equals(value))) {
                 throw new JSONException("Invalid Android membership authorization coverage");
             }
         }
