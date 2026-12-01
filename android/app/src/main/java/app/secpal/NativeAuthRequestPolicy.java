@@ -228,16 +228,8 @@ final class NativeAuthRequestPolicy {
         add(routes, "GET", "/v1/addresses/de/streets", keys("name", "postal_code", "locality", "limit"), NO_CONTENT, ResponseKind.JSON);
         add(routes, "GET", "/v1/addresses/de/localities", keys("postal_code", "locality", "limit"), NO_CONTENT, ResponseKind.JSON);
 
-        add(routes, "GET", "/v1/organizational-units", keys("type", "parent_id", "is_active", "is_assignable", "per_page", "page"), JSON_CONTENT, ResponseKind.JSON);
-        add(routes, "POST", "/v1/organizational-units", NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
-        add(routes, "GET", "/v1/organizational-units/" + ID, NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
-        add(routes, "PATCH", "/v1/organizational-units/" + ID, NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
-        add(routes, "DELETE", "/v1/organizational-units/" + ID, NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
-        add(routes, "POST", "/v1/organizational-units/" + ID + "/parent", NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
-        add(routes, "DELETE", "/v1/organizational-units/" + ID + "/parent/" + ID, NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
-
-        add(routes, "GET", "/v1/lookups/legal-entities", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
-        add(routes, "GET", "/v1/lookups/legal-entities/" + ID + "/establishments", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
+        add(routes, "GET", "/v1/establishments", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
+        add(routes, "GET", "/v1/establishments/" + ID, NO_QUERY, NO_CONTENT, ResponseKind.JSON);
         add(routes, "GET", "/v1/lookups/establishments/" + ID + "/customers", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
 
         add(routes, "GET", "/v1/customers", keys("search", "is_active", "page", "per_page"), NO_CONTENT, ResponseKind.JSON);
@@ -245,26 +237,25 @@ final class NativeAuthRequestPolicy {
         add(routes, "GET", "/v1/customers/" + ID, NO_QUERY, NO_CONTENT, ResponseKind.JSON);
         add(routes, "PUT", "/v1/customers/" + ID + "/transactional-edit", NO_QUERY, JSON_CONTENT, ResponseKind.JSON, true);
         add(routes, "DELETE", "/v1/customers/" + ID, NO_QUERY, NO_CONTENT, ResponseKind.JSON);
-        add(routes, "GET", "/v1/sites", keys("search", "is_active", "customer_id", "legal_entity_id", "establishment_id", "type", "page", "per_page"), NO_CONTENT, ResponseKind.JSON);
+        add(routes, "GET", "/v1/sites", keys("search", "is_active", "customer_id", "establishment_id", "type", "page", "per_page"), NO_CONTENT, ResponseKind.JSON);
         add(routes, "POST", "/v1/sites", NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
         add(routes, "GET", "/v1/sites/" + ID, NO_QUERY, NO_CONTENT, ResponseKind.JSON);
         add(routes, "PATCH", "/v1/sites/" + ID, NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
         add(routes, "DELETE", "/v1/sites/" + ID, NO_QUERY, NO_CONTENT, ResponseKind.JSON);
 
-        add(routes, "GET", "/v1/customer-establishments", keys("customer_id", "establishment_id", "page", "per_page"), NO_CONTENT, ResponseKind.JSON);
-        add(routes, "POST", "/v1/customer-establishments", NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
-
-        add(routes, "GET", "/v1/employees", keys("status", "legal_entity_id", "establishment_id", "search", "page", "per_page"), NO_CONTENT, ResponseKind.JSON);
+        add(routes, "GET", "/v1/employees", keys("status", "establishment_id", "search", "page", "per_page"), NO_CONTENT, ResponseKind.JSON);
         add(routes, "POST", "/v1/employees", NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
         add(routes, "GET", "/v1/employees/" + ID, NO_QUERY, NO_CONTENT, ResponseKind.JSON);
         add(routes, "PATCH", "/v1/employees/" + ID, NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
-        add(routes, "POST", "/v1/employees/" + ID + "/activate", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
-        add(routes, "POST", "/v1/employees/" + ID + "/terminate", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
-        add(routes, "POST", "/v1/employees/" + ID + "/bwr/export", NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
-        add(routes, "PUT", "/v1/employees/" + ID + "/bwr/status", NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
         add(routes, "GET", "/v1/employees/" + ID + "/qualifications", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
-        add(routes, "GET", "/v1/employees/" + ID + "/documents", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
+        add(routes, "GET", "/v1/employees/" + ID + "/employment-periods", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
+        add(routes, "POST", "/v1/employees/" + ID + "/employment-periods", NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
+        add(routes, "GET", "/v1/employees/" + ID + "/employment-periods/" + ID + "/applicable-terms", keys("effective_at"), NO_CONTENT, ResponseKind.JSON);
+        add(routes, "GET", "/v1/employees/" + ID + "/establishment-assignments", keys("effective_at"), NO_CONTENT, ResponseKind.JSON);
+        add(routes, "POST", "/v1/employees/" + ID + "/establishment-assignments", NO_QUERY, JSON_CONTENT, ResponseKind.JSON);
+        add(routes, "GET", "/v1/employees/" + ID + "/personnel-evidence", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
 
+        add(routes, "GET", "/v1/onboarding/steps", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
         add(routes, "GET", "/v1/onboarding/nationalities", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
         add(routes, "GET", "/v1/onboarding/templates", NO_QUERY, NO_CONTENT, ResponseKind.JSON);
         add(routes, "GET", "/v1/onboarding/templates/" + ID, NO_QUERY, NO_CONTENT, ResponseKind.JSON);
@@ -277,7 +268,7 @@ final class NativeAuthRequestPolicy {
 
         add(routes, "GET", "/v1/activity-logs", keys(
             "page", "per_page", "from_date", "to_date", "log_name", "search",
-            "organizational_unit_id", "causer_type", "causer_id", "subject_type",
+            "causer_type", "causer_id", "subject_type",
             "subject_id", "include_verification"
         ), NO_CONTENT, ResponseKind.JSON);
         add(routes, "GET", "/v1/activity-logs/" + ID + "/verify", NO_QUERY, NO_CONTENT, ResponseKind.JSON);

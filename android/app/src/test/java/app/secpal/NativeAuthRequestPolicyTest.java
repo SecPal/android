@@ -197,38 +197,31 @@ public class NativeAuthRequestPolicyTest {
             { "POST", "/v1/me/mfa/recovery-codes/regenerate", "application/json", 2 },
             { "GET", "/v1/addresses/de/streets?name=Main&postal_code=10115&locality=Berlin&limit=10", null, 0 },
             { "GET", "/v1/addresses/de/localities?postal_code=10115&locality=Berlin&limit=10", null, 0 },
-            { "GET", "/v1/organizational-units?type=branch&parent_id=null&is_active=1&is_assignable=1&per_page=25&page=1", "application/json", 0 },
-            { "POST", "/v1/organizational-units", "application/json", 2 },
-            { "GET", "/v1/organizational-units/unit-1", "application/json", 0 },
-            { "PATCH", "/v1/organizational-units/unit-1", "application/json", 2 },
-            { "DELETE", "/v1/organizational-units/unit-1", "application/json", 0 },
-            { "POST", "/v1/organizational-units/unit-1/parent", "application/json", 2 },
-            { "DELETE", "/v1/organizational-units/unit-1/parent/unit-2", "application/json", 0 },
-            { "GET", "/v1/lookups/legal-entities", null, 0 },
-            { "GET", "/v1/lookups/legal-entities/entity-1/establishments", null, 0 },
+            { "GET", "/v1/establishments", null, 0 },
+            { "GET", "/v1/establishments/establishment-1", null, 0 },
             { "GET", "/v1/lookups/establishments/establishment-1/customers", null, 0 },
             { "GET", "/v1/customers?search=Acme&is_active=1&page=1&per_page=25", null, 0 },
             { "POST", "/v1/customers", "application/json", 2 },
             { "GET", "/v1/customers/customer-1", null, 0 },
             { "PUT", "/v1/customers/customer-1/transactional-edit", "application/json", 2, "\"snapshot\"" },
             { "DELETE", "/v1/customers/customer-1", null, 0 },
-            { "GET", "/v1/sites?search=North&is_active=1&customer_id=1&legal_entity_id=entity-1&establishment_id=establishment-1&type=branch&page=1&per_page=25", null, 0 },
+            { "GET", "/v1/sites?search=North&is_active=1&customer_id=1&establishment_id=establishment-1&type=permanent&page=1&per_page=25", null, 0 },
             { "POST", "/v1/sites", "application/json", 2 },
             { "GET", "/v1/sites/site-1", null, 0 },
             { "PATCH", "/v1/sites/site-1", "application/json", 2 },
             { "DELETE", "/v1/sites/site-1", null, 0 },
-            { "GET", "/v1/customer-establishments?customer_id=customer-1&establishment_id=establishment-1&page=1&per_page=25", null, 0 },
-            { "POST", "/v1/customer-establishments", "application/json", 2 },
-            { "GET", "/v1/employees?status=active&legal_entity_id=entity-1&establishment_id=establishment-1&search=Jane&page=1&per_page=25", null, 0 },
+            { "GET", "/v1/employees?status=active&establishment_id=establishment-1&search=Jane&page=1&per_page=25", null, 0 },
             { "POST", "/v1/employees", "application/json", 2 },
             { "GET", "/v1/employees/employee-1", null, 0 },
             { "PATCH", "/v1/employees/employee-1", "application/json", 2 },
-            { "POST", "/v1/employees/employee-1/activate", null, 0 },
-            { "POST", "/v1/employees/employee-1/terminate", null, 0 },
-            { "POST", "/v1/employees/employee-1/bwr/export", "application/json", 2 },
-            { "PUT", "/v1/employees/employee-1/bwr/status", "application/json", 2 },
             { "GET", "/v1/employees/employee-1/qualifications", null, 0 },
-            { "GET", "/v1/employees/employee-1/documents", null, 0 },
+            { "GET", "/v1/employees/employee-1/employment-periods", null, 0 },
+            { "POST", "/v1/employees/employee-1/employment-periods", "application/json", 2 },
+            { "GET", "/v1/employees/employee-1/employment-periods/period-1/applicable-terms?effective_at=2026-12-01T08%3A30%3A00Z", null, 0 },
+            { "GET", "/v1/employees/employee-1/establishment-assignments?effective_at=2026-12-01T08%3A30%3A00Z", null, 0 },
+            { "POST", "/v1/employees/employee-1/establishment-assignments", "application/json", 2 },
+            { "GET", "/v1/employees/employee-1/personnel-evidence", null, 0 },
+            { "GET", "/v1/onboarding/steps", null, 0 },
             { "GET", "/v1/onboarding/nationalities", null, 0 },
             { "GET", "/v1/onboarding/templates", null, 0 },
             { "GET", "/v1/onboarding/templates/template-1", null, 0 },
@@ -238,7 +231,7 @@ public class NativeAuthRequestPolicyTest {
             { "POST", "/v1/onboarding/submissions/submission-1/files", "multipart/form-data; boundary=x", 16 },
             { "DELETE", "/v1/onboarding/submissions/submission-1/files/file-1", null, 0 },
             { "POST", "/v1/onboarding-review/employees/employee-1/confirm", "application/json", 2 },
-            { "GET", "/v1/activity-logs?page=1&per_page=25&from_date=2026-01-01&to_date=2026-01-31&log_name=default&search=updated&organizational_unit_id=unit-1&causer_type=user&causer_id=user-1&subject_type=employee&subject_id=employee-1&include_verification=1", null, 0 },
+            { "GET", "/v1/activity-logs?page=1&per_page=25&from_date=2026-01-01&to_date=2026-01-31&log_name=default&search=updated&causer_type=user&causer_id=user-1&subject_type=employee&subject_id=employee-1&include_verification=1", null, 0 },
             { "GET", "/v1/activity-logs/activity-1/verify", null, 0 },
         };
 
@@ -271,7 +264,6 @@ public class NativeAuthRequestPolicyTest {
             { "POST", "/v1/sites/site-1/cost-centers", "application/json", 2 },
             { "POST", "/v1/customers/customer-1/assignments", "application/json", 2 },
             { "POST", "/v1/employees/employee-1/documents", "multipart/form-data; boundary=x", 16 },
-            { "GET", "/v1/onboarding/steps", null, 0 },
             { "POST", "/v1/onboarding-review/submissions/submission-1/approve", null, 0 },
             { "GET", "/v1/android-enrollment-sessions?per_page=15", null, 0 },
             { "POST", "/v1/android-enrollment-sessions", "application/json", 2 },
@@ -279,6 +271,30 @@ public class NativeAuthRequestPolicyTest {
             { "GET", "/v1/activity-logs/activity-1", null, 0 },
             { "GET", "/v1/organizational-units/unit-1/ancestors", "application/json", 0 },
             { "GET", "/v1/organizational-units/unit-1/descendants", "application/json", 0 },
+            { "GET", "/v1/organizational-units?type=branch&parent_id=null&is_active=1&is_assignable=1&per_page=25&page=1", "application/json", 0 },
+            { "POST", "/v1/organizational-units", "application/json", 2 },
+            { "GET", "/v1/organizational-units/unit-1", "application/json", 0 },
+            { "PATCH", "/v1/organizational-units/unit-1", "application/json", 2 },
+            { "DELETE", "/v1/organizational-units/unit-1", "application/json", 0 },
+            { "POST", "/v1/organizational-units/unit-1/parent", "application/json", 2 },
+            { "DELETE", "/v1/organizational-units/unit-1/parent/unit-2", "application/json", 0 },
+            { "GET", "/v1/lookups/legal-entities", null, 0 },
+            { "GET", "/v1/lookups/legal-entities/entity-1/establishments", null, 0 },
+            { "GET", "/v1/customer-establishments?customer_id=customer-1&establishment_id=establishment-1&page=1&per_page=25", null, 0 },
+            { "POST", "/v1/customer-establishments", "application/json", 2 },
+            { "POST", "/v1/employees/employee-1/activate", null, 0 },
+            { "POST", "/v1/employees/employee-1/terminate", null, 0 },
+            { "POST", "/v1/employees/employee-1/bwr/export", "application/json", 2 },
+            { "PUT", "/v1/employees/employee-1/bwr/status", "application/json", 2 },
+            { "GET", "/v1/employees/employee-1/documents", null, 0 },
+            { "GET", "/v1/employees/employee-1/personnel-evidence/evidence-1/download", null, 0 },
+            { "GET", "/v1/auth/membership-context", null, 0 },
+            { "GET", "/v1/auth/membership-context/ui-authorization", null, 0 },
+            { "GET", "/v1/access-administration/recipients", null, 0 },
+            { "POST", "/v1/invitations", "application/json", 2 },
+            { "POST", "/v1/me/email-change-requests", "application/json", 2 },
+            { "POST", "/v1/me/email-change-requests/passkey-challenge", null, 0 },
+            { "PUT", "/v1/me/membership-preference", "application/json", 2 },
         };
 
         for (Object[] request : requests) {
@@ -299,6 +315,15 @@ public class NativeAuthRequestPolicyTest {
         assertRejected("POST", "/v1/customers", "text/plain", 2);
         assertRejected("GET", "/v1/customers", "application/json", 0);
         assertAcceptRejected("GET", "/v1/customers", "text/html");
+        assertRejected("GET", "/v1/employees?legal_entity_id=entity-1", null, 0);
+        assertRejected("GET", "/v1/sites?legal_entity_id=entity-1", null, 0);
+        assertRejected("GET", "/v1/activity-logs?organizational_unit_id=unit-1", null, 0);
+        assertRejected("POST", "/v1/onboarding/steps", "application/json", 2);
+        assertRejected("GET", "/v1/onboarding/steps?employee_id=employee-1", null, 0);
+        assertRejected("GET", "/v1/onboarding/steps/other", null, 0);
+        assertRejected("GET", "/v1/establishments/establishment-1?tenant_id=1", null, 0);
+        assertRejected("GET", "/v1/employees/employee-1/establishment-assignments?tenant_id=1", null, 0);
+        assertRejected("POST", "/v1/employees/employee-1/employment-periods", "text/plain", 2);
     }
 
     @Test
@@ -396,7 +421,7 @@ public class NativeAuthRequestPolicyTest {
 
     @Test
     public void rejectsBodiesForMethodsThatMustNotCarryRequestContent() {
-        assertRejected("GET", "/v1/organizational-units", "application/json", 2);
+        assertRejected("GET", "/v1/onboarding/steps", "application/json", 2);
     }
 
     private static void assertAuthorized(

@@ -1,0 +1,1 @@
+import"./iso3166CountryOptions-D-bhduk8.js";var e={street:``,house_number:null,postal_code:``,city:``,country:`DE`};function t(e){return[e.street,e.house_number].filter(Boolean).join(` `)}function n(e){return[t(e),`${e.postal_code} ${e.city}`.trim(),e.country].filter(Boolean).join(`, `)}export{n,t as r,e as t};

@@ -25,9 +25,9 @@ const protectedRouteFamilies = [
   "/v1/activity-logs",
   "/v1/addresses/de/",
   "/v1/auth/email/verification-notification",
-  "/v1/customer-establishments",
   "/v1/customers",
   "/v1/employees",
+  "/v1/establishments",
   "/v1/lookups/",
   "/v1/me",
   "/v1/me/mfa",
@@ -35,8 +35,21 @@ const protectedRouteFamilies = [
   "/v1/me/passkeys",
   "/v1/onboarding/",
   "/v1/onboarding-review/employees/",
-  "/v1/organizational-units",
   "/v1/sites",
+];
+const retiredRouteFamilies = [
+  "/v1/customer-establishments",
+  "/v1/lookups/legal-entities",
+  "/v1/organizational-units",
+];
+const browserOnlyRequestPaths = [
+  "/v1/access-administration/recipients",
+  "/v1/auth/membership-context",
+  "/v1/auth/password-reset-requests",
+  "/v1/invitations",
+  "/v1/me/email-change-requests",
+  "/v1/me/membership-preference",
+  "/v1/memberships",
 ];
 const browserOnlyRoutesWithinProtectedFamilies = new Set([
   "/v1/onboarding/complete",
@@ -256,7 +269,7 @@ function templateContainsQuery(node: AstNode): boolean {
 
 function isProtectedRoute(path: string): boolean {
   if (browserOnlyRoutesWithinProtectedFamilies.has(path)) return false;
-  return protectedRouteFamilies.some((family) =>
+  return [...protectedRouteFamilies, ...retiredRouteFamilies].some((family) =>
     family.endsWith("/")
       ? path.startsWith(family)
       : path === family || path.startsWith(`${family}/`)
@@ -662,7 +675,6 @@ describe("Android native-auth route inventory", () => {
       '"POST", "/v1/sites/" + ID + "/cost-centers"',
       '"POST", "/v1/customers/" + ID + "/assignments"',
       '"POST", "/v1/employees/" + ID + "/documents"',
-      '"GET", "/v1/onboarding/steps"',
       '"POST", "/v1/onboarding-review/submissions/"',
       '"GET", "/v1/android-enrollment-sessions"',
     ];
@@ -688,6 +700,17 @@ describe("generated Android frontend route parity", () => {
     expect(derivePackagedCallerContracts(generatedJavascriptFiles)).toEqual(
       parseNativeRouteContracts(nativePolicy)
     );
+  });
+
+  it("keeps retired and browser-only requests outside the native inventory", () => {
+    for (const path of [...retiredRouteFamilies, ...browserOnlyRequestPaths]) {
+      expect(generatedJavascript, path).not.toContain(path);
+      expect(nativePolicy, path).not.toContain(path);
+    }
+    expect(generatedJavascript).not.toContain("email/verifications");
+    expect(generatedJavascript).not.toContain("/v1/auth/${");
+    expect(generatedJavascript).not.toContain("/personnel-evidence/");
+    expect(nativePolicy).not.toContain("/personnel-evidence/");
   });
 
   it("keeps removed Android provisioning requests out of the packaged app", () => {

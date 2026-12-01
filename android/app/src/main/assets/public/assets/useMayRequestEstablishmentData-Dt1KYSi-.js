@@ -1,0 +1,1 @@
+import{nr as e}from"./index-Dj-H4_Zt.js";import{n as t}from"./useUserCapabilities-ZzujncTv.js";function n(){let{organization:n}=t();return n||e().kind===`native-bridge`}export{n as t};

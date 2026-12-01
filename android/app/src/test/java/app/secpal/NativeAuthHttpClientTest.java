@@ -36,6 +36,7 @@ import org.robolectric.RobolectricTestRunner;
 
 @RunWith(RobolectricTestRunner.class)
 public class NativeAuthHttpClientTest {
+    private static final String REDIRECT_SOURCE_PATH = "/v1/employees/employee-1/employment-periods";
 
     @Test
     public void snapshotValidatorAndConditionalEditStatusesCrossTheNativeTransportUnchanged() throws Exception {
@@ -850,8 +851,8 @@ public class NativeAuthHttpClientTest {
                     client.request(
                         "https://api.secpal.dev",
                         "native-secret",
-                        "PUT",
-                        "/v1/employees/employee-1/bwr/status",
+                        "POST",
+                        REDIRECT_SOURCE_PATH,
                         "e30=",
                         "application/json",
                         "application/json"
@@ -860,7 +861,7 @@ public class NativeAuthHttpClientTest {
                     assertEquals(status, expected.getStatusCode());
                     assertEquals(1, openedConnections.get());
                     assertFalse(captured[0].getInstanceFollowRedirects());
-                    assertEquals("PUT", captured[0].getRequestMethod());
+                    assertEquals("POST", captured[0].getRequestMethod());
                     assertEquals("Bearer native-secret", captured[0].getRequestProperty("Authorization"));
                     assertTrue(Arrays.equals(
                         "{}".getBytes(StandardCharsets.UTF_8),
@@ -901,15 +902,15 @@ public class NativeAuthHttpClientTest {
                         client.request(
                             "https://127.0.0.1:" + sourcePort,
                             "native-secret",
-                            "PUT",
-                            "/v1/employees/employee-1/bwr/status",
+                            "POST",
+                            REDIRECT_SOURCE_PATH,
                             "e30=",
                             "application/json",
                             "application/json"
                         );
                     } catch (NativeAuthHttpException expected) {
                         assertEquals(status, expected.getStatusCode());
-                        assertEquals("PUT", sourceServer.getLastMethod());
+                        assertEquals("POST", sourceServer.getLastMethod());
                         assertEquals("Bearer native-secret", sourceServer.getLastAuthorization());
                         assertTrue(Arrays.equals(
                             "{}".getBytes(StandardCharsets.UTF_8),
@@ -1197,8 +1198,6 @@ public class NativeAuthHttpClientTest {
     }
 
     private static final class RedirectTestServer implements AutoCloseable {
-        private static final String SOURCE_PATH = "/v1/employees/employee-1/bwr/status";
-
         private final ServerSocket serverSocket;
         private final Thread serverThread;
         private final AtomicInteger sourceRequests = new AtomicInteger();
@@ -1264,7 +1263,7 @@ public class NativeAuthHttpClientTest {
             }
 
             OutputStream output = socket.getOutputStream();
-            if (SOURCE_PATH.equals(path)) {
+            if (REDIRECT_SOURCE_PATH.equals(path)) {
                 sourceRequests.incrementAndGet();
                 lastMethod = requestLine[0];
                 lastAuthorization = authorization;

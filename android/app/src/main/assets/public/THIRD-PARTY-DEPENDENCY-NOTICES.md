@@ -58,7 +58,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## @capacitor/core@8.5.3
+## @capacitor/core@8.6.3
 
 ### LICENSE
 
@@ -294,7 +294,7 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
-## @lingui/core@6.10.1
+## @lingui/core@6.12.0
 
 ### LICENSE
 
@@ -322,7 +322,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-## @lingui/message-utils@6.10.1
+## @lingui/message-utils@6.12.0
 
 ### LICENSE
 
@@ -350,7 +350,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-## @lingui/react@6.10.1
+## @lingui/react@6.12.0
 
 ### LICENSE
 
@@ -962,7 +962,7 @@ THE SOFTWARE.
 ```
 ````
 
-## lucide-react@1.61.0
+## lucide-react@1.82.0
 
 ### LICENSE
 
@@ -1092,7 +1092,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## react-router@8.5.0
+## react-router@8.5.3
 
 ### LICENSE.md
 
@@ -1206,7 +1206,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## tailwind-merge@3.7.0
+## tailwind-merge@3.7.1
 
 ### LICENSE.md
 
@@ -1234,7 +1234,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## tailwindcss@4.3.3
+## tailwindcss@4.3.5
 
 ### LICENSE
 
