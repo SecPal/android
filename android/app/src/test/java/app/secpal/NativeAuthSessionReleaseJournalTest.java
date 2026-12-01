@@ -89,7 +89,8 @@ public class NativeAuthSessionReleaseJournalTest {
         journal.append(retiring, ORIGIN, "synthetic-current-authority");
         assertTrue(retiring.commit());
         List<String> sent = new ArrayList<>();
-        var releases = new NativeAuthDeferredSessionRelease(journal, (origin, authority, cancellation) -> {
+        var releases = new NativeAuthDeferredSessionRelease(journal, (origin, authority, cancellation) -> true,
+            (origin, authority, cancellation) -> {
             sent.add(origin + "/" + authority);
             if (origin.equals(ORIGIN)) {
                 throw new NativeAuthHttpException("Already rejected", 401);
@@ -109,6 +110,40 @@ public class NativeAuthSessionReleaseJournalTest {
         assertEquals(2, journal.pending().size());
         assertFalse(journal.pending().stream()
             .anyMatch(event -> event.authority.equals("synthetic-expired-authority")));
+    }
+
+    @Test
+    public void releaseRemainsPendingThroughPushAndLogoutFailuresAcrossRestart() throws Exception {
+        SharedPreferences preferences = preferences();
+        var cipher = new MemoryCipher();
+        var first = new NativeAuthSessionReleaseJournal(preferences, cipher);
+        String authority = "synthetic-release-authority";
+        first.request(ORIGIN, authority);
+        first.request(ORIGIN, authority);
+        assertEquals(1, first.pending().size());
+
+        var journal = new NativeAuthSessionReleaseJournal(preferences, cipher);
+        var cancel = new NativeAuthHttpClient.CancellationSignal();
+        var afterRestart = new NativeAuthDeferredSessionRelease(journal,
+            (origin, token, signal) -> { throw new TokenStorageException("fixture push key unavailable", null); },
+            (origin, token, signal) -> fail("An unresolved push release cannot revoke its bearer"));
+        afterRestart.drain(null, null, cancel);
+        assertTrue(journal.contains(ORIGIN, authority));
+
+        var afterPush = new NativeAuthDeferredSessionRelease(journal,
+            (origin, token, signal) -> true,
+            (origin, token, signal) -> { throw new NativeAuthHttpException("fixture offline", 503); });
+        afterPush.drain(null, null, cancel);
+        assertTrue(journal.contains(ORIGIN, authority));
+        var completed = new NativeAuthDeferredSessionRelease(journal,
+            (origin, token, signal) -> true,
+            (origin, token, signal) -> {
+                assertEquals(ORIGIN, origin);
+                assertEquals(authority, token);
+                throw new NativeAuthHttpException("fixture bearer already revoked", 401);
+            });
+        completed.drain(null, null, cancel);
+        assertTrue(journal.pending().isEmpty());
     }
 
     private static SharedPreferences preferences() {

@@ -47,6 +47,12 @@ public class NativeAuthInvalidationCoordinatorTest {
         };
         NativeAuthInvalidationCoordinator coordinator = new NativeAuthInvalidationCoordinator(
             tokens,
+            (origin, authority) -> {
+                assertEquals(ORIGIN, origin);
+                assertEquals(AUTHORITY, authority);
+                operations.add("retain");
+                return true;
+            },
             (origin, authority, cancellation) -> {
                 assertEquals(ORIGIN, origin);
                 assertEquals(AUTHORITY, authority);
@@ -63,7 +69,7 @@ public class NativeAuthInvalidationCoordinatorTest {
             }
         );
         boolean result = coordinator.invalidateRejected(ORIGIN, new NativeAuthHttpClient.CancellationSignal());
-        assertEquals(List.of("state", "fcm", "bearer"), operations);
+        assertEquals(List.of("retain", "state", "fcm", "bearer"), operations);
         return result;
     }
 }

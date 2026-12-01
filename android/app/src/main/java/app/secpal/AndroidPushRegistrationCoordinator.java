@@ -366,9 +366,9 @@ final class AndroidPushRegistrationCoordinator {
         AndroidPushIdentityStorage.State candidate = null;
         String fingerprint = null;
         String credentialFingerprint = null;
+        String authority = normalizeAuthority(registrationAuthority);
         try {
             cancellation.throwIfCancelled();
-            String authority = normalizeAuthority(registrationAuthority);
             if (authority == null) {
                 return publish(Outcome.of(Outcome.Kind.AUTHENTICATION_REJECTED));
             }
@@ -430,7 +430,8 @@ final class AndroidPushRegistrationCoordinator {
                 AndroidPushIdentityStorage.State registered = storage.markRegistered(
                     attempt,
                     fingerprint,
-                    credentialFingerprint
+                    credentialFingerprint,
+                    authority
                 );
                 cancellation.throwIfCancelled();
                 if (registered == null) {
@@ -479,7 +480,7 @@ final class AndroidPushRegistrationCoordinator {
                 || exception.getResponseStatusCode() == 201)) {
                 try {
                     // A late cancellation does not erase the server's positive receipt.
-                    storage.markRegistered(attempt, fingerprint, credentialFingerprint);
+                    storage.markRegistered(attempt, fingerprint, credentialFingerprint, authority);
                 } catch (TokenStorageException storageFailure) {
                     return publish(Outcome.of(Outcome.Kind.RETRYABLE_FAILURE));
                 }
@@ -587,7 +588,7 @@ final class AndroidPushRegistrationCoordinator {
         return sha256(token);
     }
 
-    private static String sha256(String material) {
+    static String sha256(String material) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(
                 material.getBytes(StandardCharsets.UTF_8)

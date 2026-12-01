@@ -47,6 +47,7 @@ final class AndroidPushIdentityStorage {
         private final long tokenReceivedAt;
         private final String registeredFingerprint;
         private final String registeredCredentialFingerprint;
+        private final String registeredAuthorityFingerprint;
         private final long registeredAt;
         private final String pendingRevocationApiOrigin;
         private final String pendingRevocationInstallationId;
@@ -64,6 +65,7 @@ final class AndroidPushIdentityStorage {
             long tokenReceivedAt,
             String registeredFingerprint,
             String registeredCredentialFingerprint,
+            String registeredAuthorityFingerprint,
             long registeredAt,
             String pendingRevocationApiOrigin,
             String pendingRevocationInstallationId,
@@ -81,6 +83,7 @@ final class AndroidPushIdentityStorage {
             this.registeredFingerprint = registeredFingerprint;
             this.registeredCredentialFingerprint =
                 registeredCredentialFingerprint;
+            this.registeredAuthorityFingerprint = registeredAuthorityFingerprint;
             this.registeredAt = registeredAt;
             this.pendingRevocationApiOrigin = pendingRevocationApiOrigin;
             this.pendingRevocationInstallationId = pendingRevocationInstallationId;
@@ -150,7 +153,8 @@ final class AndroidPushIdentityStorage {
         State requiringAuthenticationLogout() {
             return new State(
                 apiOrigin, metadataRevision, installationId, token, tokenReceivedAt,
-                registeredFingerprint, registeredCredentialFingerprint, registeredAt,
+                registeredFingerprint, registeredCredentialFingerprint,
+                registeredAuthorityFingerprint, registeredAt,
                 pendingRevocationApiOrigin, pendingRevocationInstallationId, pendingRevocationAuthToken,
                 true, pendingRebindApiOrigin, pendingRebindAuthToken, reconfigurationRequired
             );
@@ -179,6 +183,7 @@ final class AndroidPushIdentityStorage {
                 installationId,
                 token,
                 tokenReceivedAt,
+                null,
                 null,
                 null,
                 0,
@@ -233,6 +238,9 @@ final class AndroidPushIdentityStorage {
                     "registeredCredentialFingerprint",
                     registeredCredentialFingerprint
                 );
+            }
+            if (registeredAuthorityFingerprint != null) {
+                json.put("registeredAuthorityFingerprint", registeredAuthorityFingerprint);
             }
             if (hasPendingRevocation()) {
                 json.put("pendingRevocationApiOrigin", pendingRevocationApiOrigin);
@@ -420,6 +428,38 @@ final class AndroidPushIdentityStorage {
         return authReleases;
     }
 
+    /**
+     * Recovers a release after restart without applying its bearer to a later
+     * registration, even when both credentials use the same API origin.
+     * The caller holds the registration transition until its cleanup finishes.
+     */
+    boolean retainRegistrationForRelease(String origin, String authority) throws TokenStorageException {
+        synchronized (STATE_TRANSITION) {
+            Snapshot observed = snapshot();
+            State current = observed.state();
+            if (current == null) {
+                return false;
+            }
+            if (current.hasPendingRevocation(origin, current.pendingRevocationInstallationId(), authority)) {
+                return true;
+            }
+            if (!current.hasServerRegistration() || !current.apiOrigin().equals(origin)) {
+                return false;
+            }
+            if (current.registeredAuthorityFingerprint == null) {
+                throw new TokenStorageException("Android push registration authority is unavailable", null);
+            }
+            if (!current.registeredAuthorityFingerprint.equals(AndroidPushRegistrationCoordinator.sha256(authority))) {
+                return false;
+            }
+            if (current.hasPendingRebind() || hasLocalRebind()) {
+                throw new TokenStorageException("Android push rebinding is still pending", null);
+            }
+            retainCurrentRegistrationForRevocation(authority, false, observed);
+            return true;
+        }
+    }
+
     void holdLocalRebind(Object owner) {
         localRebindOwner = owner;
     }
@@ -517,6 +557,7 @@ final class AndroidPushIdentityStorage {
                 0,
                 null,
                 null,
+                null,
                 0,
                 pendingRevocationApiOrigin,
                 pendingRevocationInstallationId,
@@ -583,6 +624,7 @@ final class AndroidPushIdentityStorage {
                 current.tokenReceivedAt(),
                 current.registeredFingerprint,
                 current.registeredCredentialFingerprint,
+                current.registeredAuthorityFingerprint,
                 current.registeredAt,
                 current.pendingRevocationApiOrigin(),
                 current.pendingRevocationInstallationId(),
@@ -631,6 +673,7 @@ final class AndroidPushIdentityStorage {
                     current.tokenReceivedAt(),
                     current.registeredFingerprint,
                     current.registeredCredentialFingerprint,
+                    current.registeredAuthorityFingerprint,
                     current.registeredAt,
                     current.pendingRevocationApiOrigin(),
                     current.pendingRevocationInstallationId(),
@@ -701,6 +744,7 @@ final class AndroidPushIdentityStorage {
                 current.tokenReceivedAt(),
                 current.registeredFingerprint,
                 current.registeredCredentialFingerprint,
+                current.registeredAuthorityFingerprint,
                 current.registeredAt,
                 current.apiOrigin(),
                 normalizedInstallationId,
@@ -770,6 +814,7 @@ final class AndroidPushIdentityStorage {
                 current.tokenReceivedAt(),
                 null,
                 null,
+                null,
                 0,
                 current.apiOrigin(),
                 current.installationId(),
@@ -820,6 +865,7 @@ final class AndroidPushIdentityStorage {
             installationIdFactory.create(),
             null,
             0,
+            null,
             null,
             null,
             0,
@@ -914,6 +960,7 @@ final class AndroidPushIdentityStorage {
                 Math.max(clock.currentTimeMillis(), latestTransitionAt + 1L),
                 current.registeredFingerprint,
                 current.registeredCredentialFingerprint,
+                current.registeredAuthorityFingerprint,
                 current.registeredAt,
                 current.pendingRevocationApiOrigin(),
                 current.pendingRevocationInstallationId(),
@@ -931,7 +978,8 @@ final class AndroidPushIdentityStorage {
     State markRegistered(
         Snapshot expected,
         String registrationFingerprint,
-        String credentialFingerprint
+        String credentialFingerprint,
+        String authority
     ) throws TokenStorageException {
         synchronized (STATE_TRANSITION) {
             Snapshot currentSnapshot = snapshot();
@@ -944,6 +992,7 @@ final class AndroidPushIdentityStorage {
             }
             String normalizedFingerprint;
             String normalizedCredentialFingerprint;
+            String authorityFingerprint = AndroidPushRegistrationCoordinator.sha256(authority);
             try {
                 normalizedFingerprint = normalizeRegistrationFingerprint(
                     registrationFingerprint
@@ -965,6 +1014,7 @@ final class AndroidPushIdentityStorage {
                 current.tokenReceivedAt(),
                 normalizedFingerprint,
                 normalizedCredentialFingerprint,
+                authorityFingerprint,
                 Math.max(
                     clock.currentTimeMillis(),
                     Math.max(
@@ -1005,6 +1055,7 @@ final class AndroidPushIdentityStorage {
                 current.tokenReceivedAt(),
                 current.registeredFingerprint,
                 current.registeredCredentialFingerprint,
+                current.registeredAuthorityFingerprint,
                 current.registeredAt,
                 current.pendingRevocationApiOrigin(),
                 current.pendingRevocationInstallationId(),
@@ -1031,6 +1082,7 @@ final class AndroidPushIdentityStorage {
                 current.installationId(),
                 current.token(),
                 current.tokenReceivedAt(),
+                null,
                 null,
                 null,
                 0,
@@ -1070,6 +1122,7 @@ final class AndroidPushIdentityStorage {
                 current.tokenReceivedAt(),
                 current.registeredFingerprint,
                 current.registeredCredentialFingerprint,
+                current.registeredAuthorityFingerprint,
                 current.registeredAt,
                 null,
                 null,
@@ -1109,6 +1162,7 @@ final class AndroidPushIdentityStorage {
                 current.tokenReceivedAt(),
                 current.registeredFingerprint,
                 current.registeredCredentialFingerprint,
+                current.registeredAuthorityFingerprint,
                 current.registeredAt,
                 null,
                 null,
@@ -1175,8 +1229,12 @@ final class AndroidPushIdentityStorage {
                         "Invalid Android push registration credential fingerprint"
                     );
                 }
+                String registeredAuthorityFingerprint = json.has("registeredAuthorityFingerprint")
+                    ? normalizeRegistrationFingerprint(json.getString("registeredAuthorityFingerprint"))
+                    : null;
                 if ((registeredFingerprint == null
                         && (registeredCredentialFingerprint != null
+                            || registeredAuthorityFingerprint != null
                             || registeredAt != 0))
                     || (registeredFingerprint != null
                         && (registeredAt == 0 || token == null))) {
@@ -1242,6 +1300,7 @@ final class AndroidPushIdentityStorage {
                     tokenReceivedAt,
                     registeredFingerprint,
                     registeredCredentialFingerprint,
+                    registeredAuthorityFingerprint,
                     registeredAt,
                     pendingRevocationApiOrigin,
                     pendingRevocationInstallationId,
@@ -1252,13 +1311,13 @@ final class AndroidPushIdentityStorage {
                     reconfigurationRequired
                 );
             } catch (JSONException | IllegalArgumentException | ClassCastException exception) {
-                invalidateUnreadableIdentityForTokenRotation();
+                quarantineUnreadableIdentity();
                 throw new TokenStorageException(
                     "Failed to decode Android push identity",
                     exception
                 );
             } catch (TokenStorageException exception) {
-                invalidateUnreadableIdentityForTokenRotation();
+                quarantineUnreadableIdentity();
                 throw exception;
             }
         }
@@ -1269,7 +1328,7 @@ final class AndroidPushIdentityStorage {
             try {
                 return preferences.getBoolean(TOKEN_ROTATION_REQUIRED_KEY, false);
             } catch (ClassCastException exception) {
-                invalidateUnreadableIdentityForTokenRotation();
+                quarantineUnreadableIdentity();
                 throw new TokenStorageException(
                     "Failed to decode Android push token rotation requirement",
                     exception
@@ -1440,6 +1499,18 @@ final class AndroidPushIdentityStorage {
         }
     }
 
+    private void quarantineUnreadableIdentity() throws TokenStorageException {
+        if (!authReleases.hasEntries()) {
+            invalidateUnreadableIdentityForTokenRotation();
+            return;
+        }
+        // A release may be waiting for this installation ID. Keep the protected
+        // record unusable for registration while its cipher or storage recovers.
+        if (!preferences.edit().putBoolean(TOKEN_ROTATION_REQUIRED_KEY, true).commit()) {
+            throw new TokenStorageException("Failed to quarantine Android push identity", null);
+        }
+    }
+
     /**
      * Fails unless the durable binding still matches what the caller validated.
      *
@@ -1490,6 +1561,7 @@ final class AndroidPushIdentityStorage {
             current.tokenReceivedAt(),
             current.registeredFingerprint,
             current.registeredCredentialFingerprint,
+            current.registeredAuthorityFingerprint,
             current.registeredAt,
             current.pendingRevocationApiOrigin(),
             current.pendingRevocationInstallationId(),

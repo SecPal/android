@@ -1539,7 +1539,8 @@ public class AndroidPushRebindCoordinatorTest {
                 storage.markRegistered(
                     storage.snapshot(),
                     "e".repeat(64),
-                    "f".repeat(64)
+                    "f".repeat(64),
+                    "fixture-bearer"
                 );
             } catch (TokenStorageException exception) {
                 throw new AssertionError(exception);
@@ -1606,7 +1607,8 @@ public class AndroidPushRebindCoordinatorTest {
         storage.markRegistered(
             storage.snapshot(),
             "1".repeat(64),
-            "2".repeat(64)
+            "2".repeat(64),
+            "fixture-bearer"
         );
 
         AndroidPushRebindCoordinator.Outcome replaced =
@@ -1865,7 +1867,8 @@ public class AndroidPushRebindCoordinatorTest {
         AndroidPushIdentityStorage.State registered = storage.markRegistered(
             storage.snapshot(),
             "a".repeat(64),
-            "b".repeat(64)
+            "b".repeat(64),
+            "fixture-bearer"
         );
         return registered.installationId();
     }

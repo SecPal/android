@@ -652,6 +652,26 @@ final class AndroidPushRebindCoordinator {
         );
     }
 
+    boolean completeSessionRelease(
+        String origin, String authority, NativeAuthHttpClient.CancellationSignal cancellation
+    ) {
+        try {
+            return storage.withRegistrationTransition(() -> {
+                try {
+                    if (!storage.retainRegistrationForRelease(origin, authority)) {
+                        return true;
+                    }
+                    Cleanup cleanup = cleanupRetainedRegistration(cancellation);
+                    return cleanup == Cleanup.COMPLETED || cleanup == Cleanup.AUTHORITY_REJECTED;
+                } catch (TokenStorageException exception) {
+                    return false;
+                }
+            });
+        } catch (RuntimeException exception) {
+            return false;
+        }
+    }
+
     private Outcome retryCleanup(
         NativeAuthHttpClient.CancellationSignal cancellation
     ) {

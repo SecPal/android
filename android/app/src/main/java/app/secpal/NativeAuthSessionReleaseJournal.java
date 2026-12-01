@@ -13,7 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/** Authentication-owned, encrypted events for completed deferred push cleanup. */
+/** Authentication-owned, encrypted requests for releasing exact session authorities. */
 final class NativeAuthSessionReleaseJournal {
     private static final String PREFIX = "native_auth_session_release_v1_";
     private final SharedPreferences preferences;
@@ -32,11 +32,14 @@ final class NativeAuthSessionReleaseJournal {
     }
 
     /**
-     * Adds the release to the edit that durably retires its push registration.
-     * The caller commits both changes together.
+     * Adds a release to the edit that retires its push registration. A request
+     * already retained by authentication also covers this cleanup.
      */
     void append(SharedPreferences.Editor editor, String origin, String authority)
         throws TokenStorageException {
+        if (contains(origin, authority)) {
+            return;
+        }
         UUID id = UUID.randomUUID();
         try {
             Release release = new Release(id, origin, authority);
@@ -52,6 +55,23 @@ final class NativeAuthSessionReleaseJournal {
         } catch (JSONException | IllegalArgumentException exception) {
             throw new TokenStorageException("Unable to encode a deferred session release", null);
         }
+    }
+
+    void request(String origin, String authority) throws TokenStorageException {
+        SharedPreferences.Editor editor = preferences.edit();
+        append(editor, origin, authority);
+        if (!editor.commit()) {
+            throw new TokenStorageException("Unable to retain a deferred session release", null);
+        }
+    }
+
+    boolean contains(String origin, String authority) throws TokenStorageException {
+        return origin != null && authority != null && pending().stream()
+            .anyMatch(release -> release.origin.equals(origin) && release.authority.equals(authority));
+    }
+
+    boolean hasEntries() {
+        return preferences.getAll().keySet().stream().anyMatch(key -> key.startsWith(PREFIX));
     }
 
     List<Release> pending() throws TokenStorageException {
