@@ -14,10 +14,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import tempfile
 import time
 from urllib.request import Request, parse_http_list, urlopen
+from zipfile import BadZipFile, ZipFile
 
 
 STATUS_URL = "https://android.googleapis.com/attestation/status"
@@ -161,6 +163,33 @@ def artifact_identity(tools, path, package):
                          signed.stdout, re.M)
     require(len(signers) == 1, "apk_signer_count")
     return int(match[2] or "0"), signers[0].decode()
+
+
+def defined_dex_classes(tools, apk):
+    with ZipFile(apk) as archive, tempfile.TemporaryDirectory(prefix="work-dex.") as directory:
+        dex_files = [
+            entry for entry in archive.infolist()
+            if re.fullmatch(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", entry.filename)
+        ]
+        require(dex_files and len({entry.filename for entry in dex_files}) == len(dex_files), "apk_dex")
+        classes = set()
+        dex = Path(directory) / "classes.dex"
+        for entry in dex_files:
+            with archive.open(entry) as source, dex.open("wb") as target:
+                shutil.copyfileobj(source, target)
+            dump = run("dexdump", tools / "dexdump", dex).stdout
+            classes.update(re.findall(rb"^\s*Class descriptor\s*:\s*'(L[^'\r\n]+;)'\s*$", dump, re.M))
+        require(classes, "apk_dex")
+        return classes
+
+
+def verify_instrumentation_classes(tools, work, test):
+    required = {
+        ("L" + name.replace(".", "/") + ";").encode("ascii")
+        for name in (RUNNER.split("/", 1)[1], TEST)
+    }
+    require(required <= defined_dex_classes(tools, test), "instrumentation_dex")
+    require(required.isdisjoint(defined_dex_classes(tools, work)), "instrumentation_dex_isolation")
 
 
 class Device:
@@ -330,6 +359,7 @@ def inspect_prepared(args):
     version, signer = artifact_identity(args.build_tools, work, PACKAGES[0])
     _, test_signer = artifact_identity(args.build_tools, test, PACKAGES[1])
     require(signer == test_signer, "instrumentation_signer")
+    verify_instrumentation_classes(args.build_tools, work, test)
     return scope, work, test, version, signer
 
 
@@ -445,7 +475,7 @@ def main():
             write_evidence(private, audit)
             write_evidence(args.evidence, evidence)
             print("Isolated physical trial completed. Submit the bounded evidence for independent review.")
-    except (QualificationError, ValueError, OSError, TypeError, KeyError) as error:
+    except (QualificationError, BadZipFile, ValueError, OSError, TypeError, KeyError) as error:
         label = str(error) if isinstance(error, QualificationError) else "unavailable_or_invalid_input"
         parser.exit(1, "Work qualification stopped: " + label + "\n")
 

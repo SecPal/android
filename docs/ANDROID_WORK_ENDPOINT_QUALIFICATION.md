@@ -110,7 +110,9 @@ The two APKs are `work-debug.apk` and `work-debug-androidTest.apk`. Both
 use a fresh local Work debug keystore generated in the disposable build
 directory by the existing Work Gradle task. APK identity, instrumentation
 target, signing certificate and artifact digests are verified before
-installation. The temporary keys and APKs are removed at exit. No
+installation. DEX inspection requires the AndroidX runner and the
+qualification test class in the instrumentation APK and checks their
+absence from the Work APK. The temporary keys and APKs are removed at exit. No
 production private signing key is needed. The same runner's
 `--prepare-only WORK_CANDIDATE_SHA` mode validates the local build and
 verifier without a device and produces preparation evidence only.

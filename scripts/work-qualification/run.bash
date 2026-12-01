@@ -43,6 +43,7 @@ fi
 test -x "$sdk/platform-tools/adb"
 test -x "$build_tools/aapt2"
 test -x "$build_tools/apksigner"
+test -x "$build_tools/dexdump"
 test "$(node -p 'process.versions.node.split(".")[0]')" = 26
 command -v openssl >/dev/null
 
@@ -66,6 +67,7 @@ cat >> "$scratch/work/android/work/build.gradle" <<'GRADLE'
 android.defaultConfig.testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
 dependencies {
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation 'androidx.test:runner:1.6.1'
 }
 GRADLE
 

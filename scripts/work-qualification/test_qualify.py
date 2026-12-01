@@ -6,10 +6,41 @@ from email.message import Message
 from io import BytesIO
 from pathlib import Path
 from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import qualify
+
+
+class InstrumentationDexTest(unittest.TestCase):
+    runner = b"Landroidx/test/runner/AndroidJUnitRunner;"
+    probe = b"Lapp/secpal/WorkEndpointHardwareQualificationTest;"
+
+    def test_requires_definitions_in_test_apk_and_excludes_them_from_work_apk(self):
+        def fake_dexdump(_label, _tool, dex):
+            return CompletedProcess([], 0, dex.read_bytes(), b"")
+
+        def declared(descriptor):
+            return b"  Class descriptor  : '" + descriptor + b"'\n"
+
+        with TemporaryDirectory() as directory, patch.object(qualify, "run", side_effect=fake_dexdump):
+            work = Path(directory) / "work.apk"
+            test = Path(directory) / "test.apk"
+            with ZipFile(work, "w") as archive:
+                archive.writestr("classes.dex", declared(b"Lapp/secpal/MainActivity;"))
+            with ZipFile(test, "w") as archive:
+                archive.writestr("classes.dex", declared(self.probe) + b"String reference: " + self.runner)
+            with self.assertRaisesRegex(qualify.QualificationError, "^instrumentation_dex$"):
+                qualify.verify_instrumentation_classes(Path(directory), work, test)
+            with ZipFile(test, "a") as archive:
+                archive.writestr("classes2.dex", declared(self.runner))
+            qualify.verify_instrumentation_classes(Path(directory), work, test)
+            with ZipFile(work, "a") as archive:
+                archive.writestr("classes2.dex", declared(self.runner))
+            with self.assertRaisesRegex(qualify.QualificationError, "^instrumentation_dex_isolation$"):
+                qualify.verify_instrumentation_classes(Path(directory), work, test)
 
 
 class DeviceInventoryTest(unittest.TestCase):
