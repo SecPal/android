@@ -120,6 +120,26 @@ if is_maven_central_http_403; then
     fi
 fi
 
+wait_after_device_failure() {
+    # Bound the whole noninteractive wait group, including stalled ADB children.
+    timeout --verbose --kill-after=5s "${readiness_timeout}s" \
+        bash "${repo_root}/scripts/wait-for-android-device.sh" \
+        "$serial" "$readiness_timeout" "$@"
+}
+
+if (( api_level == 24 )) && [[ "$serial" == emulator-* ]] &&
+    grep -Fq "Failed to start Emulator console for ${serial#emulator-}" "$attempt_log" &&
+    grep -Fq "Starting 0 tests on $serial " "$attempt_log" &&
+    grep -Fq 'Failed to install split APK(s)' "$attempt_log" &&
+    grep -Fq 'Failed to install-write all apks' "$attempt_log" &&
+    ! grep -Eq '(Starting|Finished) [1-9][0-9]* tests on ' "$attempt_log"; then
+    echo "Retrying API 24 instrumentation after emulator console and APK transport failure"
+    timeout --verbose --kill-after=5s "${readiness_timeout}s" \
+        bash "${repo_root}/scripts/with-android-env.sh" adb -s "$serial" reboot
+    wait_after_device_failure "$api_level"
+    capture_connected_test
+fi
+
 if (( api_level != 37 )); then
     exit "$attempt_status"
 fi
@@ -216,10 +236,7 @@ recover_api37_failure() {
         bash "${repo_root}/scripts/with-android-env.sh" \
             adb -s "$serial" reboot
     fi
-    # Bound the whole noninteractive wait group, including stalled ADB children.
-    timeout --verbose --kill-after=5s "${readiness_timeout}s" \
-        bash "${repo_root}/scripts/wait-for-android-device.sh" \
-        "$serial" "$readiness_timeout"
+    wait_after_device_failure
 }
 
 recovered_api37_failures=()
