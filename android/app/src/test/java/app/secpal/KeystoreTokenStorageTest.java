@@ -7,6 +7,7 @@ package app.secpal;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 
 import android.content.SharedPreferences;
 
@@ -19,6 +20,25 @@ import org.junit.Test;
 public class KeystoreTokenStorageTest {
 
     @Test
+    public void failedPromotionDoesNotExposeACredentialOrDropRecovery() throws Exception {
+        var preferences = new InMemorySharedPreferences();
+        var storage = new KeystoreTokenStorage(preferences, new FakeTokenCipher());
+        storage.saveToken("old-membership-token");
+        storage.beginMembershipRotation(
+            "https://api.secpal.dev", "old-membership-token",
+            "b00dcc4f-9f7d-4602-8d55-09d99caa15fe", "0193c0c4-9c00-7000-8000-000000000001"
+        );
+        storage.retainMembershipCandidate(storage.pendingMembershipRotation(), "new-membership-token");
+        var pending = storage.pendingMembershipRotation();
+        preferences.failNextCommit = true;
+        assertThrows(TokenStorageException.class, () -> storage.promoteMembershipCandidate(pending));
+        assertEquals(pending, storage.pendingMembershipRotation());
+        assertNull(storage.getToken());
+        storage.promoteMembershipCandidate(pending);
+        assertEquals("new-membership-token", storage.getToken());
+    }
+
+    @Test
     public void membershipRotationFencesTheOldTokenAcrossRestartUntilDefinitiveCompletion()
         throws Exception {
         InMemorySharedPreferences preferences = new InMemorySharedPreferences();
@@ -26,19 +46,45 @@ public class KeystoreTokenStorageTest {
         String origin = "https://api.secpal.dev";
         KeystoreTokenStorage first = new KeystoreTokenStorage(preferences, cipher);
         first.saveToken("old-membership-token");
-        first.beginMembershipRotation(origin, "old-membership-token");
+        String revision = "b00dcc4f-9f7d-4602-8d55-09d99caa15fe";
+        String target = "0193c0c4-9c00-7000-8000-000000000001";
+        first.beginMembershipRotation(origin, "old-membership-token", revision, target);
 
         KeystoreTokenStorage restarted = new KeystoreTokenStorage(preferences, cipher);
         assertNull(restarted.getToken());
         assertEquals(origin, restarted.pendingMembershipRotation().origin());
         assertEquals("old-membership-token", restarted.pendingMembershipRotation().token());
-        restarted.cancelUnchangedMembershipRotation();
+        restarted.restoreMembershipPredecessor(restarted.pendingMembershipRotation());
         assertEquals("old-membership-token", first.getToken());
 
-        first.beginMembershipRotation(origin, "old-membership-token");
-        first.saveToken("new-membership-token");
+        first.beginMembershipRotation(origin, "old-membership-token", revision, target);
+        first.retainMembershipCandidate(first.pendingMembershipRotation(), "new-membership-token");
+        assertNull(restarted.getToken());
+        restarted.clearToken();
+        assertNull(restarted.getToken());
+        assertEquals(revision, restarted.pendingMembershipRotation().revision());
+        assertEquals(target, restarted.pendingMembershipRotation().target());
+        assertEquals("new-membership-token", restarted.pendingMembershipRotation().candidate());
+        restarted.promoteMembershipCandidate(restarted.pendingMembershipRotation());
         assertNull(restarted.pendingMembershipRotation());
         assertEquals("new-membership-token", restarted.getToken());
+    }
+
+    @Test
+    public void unreadableRotationRequiresAnExplicitAuthenticatedReplacement() throws Exception {
+        var preferences = new InMemorySharedPreferences();
+        var storage = new KeystoreTokenStorage(preferences, new FakeTokenCipher());
+        storage.saveToken("old-membership-token");
+        storage.beginMembershipRotation(
+            "https://api.secpal.dev", "old-membership-token",
+            "b00dcc4f-9f7d-4602-8d55-09d99caa15fe", "0193c0c4-9c00-7000-8000-000000000001"
+        );
+        preferences.edit().remove("membership_rotation_iv").commit();
+        assertThrows(KeystoreTokenStorage.UnreadableMembershipRotation.class, storage::pendingMembershipRotation);
+        assertThrows(TokenStorageException.class, () -> storage.saveToken("unfenced-ordinary-write"));
+        assertNull(storage.getToken());
+        storage.replaceUnreadableMembershipCredential("independent-sign-in");
+        assertEquals("independent-sign-in", storage.getToken());
     }
 
     @Test
@@ -99,6 +145,7 @@ public class KeystoreTokenStorageTest {
 
     private static final class InMemorySharedPreferences implements SharedPreferences {
         private final Map<String, String> values = new HashMap<>();
+        private boolean failNextCommit;
 
         @Override
         public Map<String, ?> getAll() { return values; }
@@ -140,7 +187,11 @@ public class KeystoreTokenStorageTest {
                 public void apply() {}
 
                 @Override
-                public boolean commit() { return true; }
+                public boolean commit() {
+                    boolean committed = !failNextCommit;
+                    failNextCommit = false;
+                    return committed;
+                }
 
                 @Override
                 public Editor putStringSet(String key, Set<String> values) { throw new UnsupportedOperationException(); }

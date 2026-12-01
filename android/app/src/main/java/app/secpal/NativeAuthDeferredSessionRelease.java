@@ -19,18 +19,26 @@ final class NativeAuthDeferredSessionRelease {
             throws IOException, JSONException, NativeAuthHttpException;
     }
 
+    interface AdoptionTransport {
+        void cancel(String origin, String authority, String revision, NativeAuthHttpClient.CancellationSignal cancellation)
+            throws IOException, JSONException, NativeAuthHttpException;
+    }
+
     private final NativeAuthSessionReleaseJournal journal;
     private final PushCleanup push;
     private final Transport transport;
+    private final AdoptionTransport adoptionTransport;
 
     NativeAuthDeferredSessionRelease(
         NativeAuthSessionReleaseJournal journal,
         PushCleanup push,
-        Transport transport
+        Transport transport,
+        AdoptionTransport adoptionTransport
     ) {
         this.journal = journal;
         this.push = push;
         this.transport = transport;
+        this.adoptionTransport = adoptionTransport;
     }
 
     boolean releases(String origin, String authority) throws TokenStorageException {
@@ -39,6 +47,11 @@ final class NativeAuthDeferredSessionRelease {
 
     void request(String origin, String authority) throws TokenStorageException {
         journal.request(origin, authority);
+    }
+
+    void requestAdoptionRelease(KeystoreTokenStorage.PendingMembershipRotation pending)
+        throws TokenStorageException {
+        journal.requestAdoptionRelease(pending);
     }
 
     void drain(String activeOrigin, String activeAuthority, NativeAuthHttpClient.CancellationSignal cancellation)
@@ -51,14 +64,19 @@ final class NativeAuthDeferredSessionRelease {
                 continue;
             }
             try {
-                if (!push.complete(release.origin, release.authority, cancellation) || cancellation.isCancelled()) {
+                if ((release.revision == null && !push.complete(release.origin, release.authority, cancellation))
+                    || cancellation.isCancelled()) {
                     continue;
                 }
             } catch (TokenStorageException exception) {
                 continue;
             }
             try {
-                transport.logout(release.origin, release.authority, cancellation);
+                if (release.revision == null) {
+                    transport.logout(release.origin, release.authority, cancellation);
+                } else {
+                    adoptionTransport.cancel(release.origin, release.authority, release.revision, cancellation);
+                }
             } catch (NativeAuthHttpException exception) {
                 if (exception.getStatusCode() != 401) {
                     continue;

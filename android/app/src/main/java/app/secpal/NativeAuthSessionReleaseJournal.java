@@ -37,17 +37,24 @@ final class NativeAuthSessionReleaseJournal {
      */
     void append(SharedPreferences.Editor editor, String origin, String authority)
         throws TokenStorageException {
-        if (contains(origin, authority)) {
+        append(editor, origin, authority, null);
+    }
+
+    private void append(SharedPreferences.Editor editor, String origin, String authority, String revision)
+        throws TokenStorageException {
+        if (pending().stream().anyMatch(release -> release.origin.equals(origin)
+            && release.authority.equals(authority) && java.util.Objects.equals(release.revision, revision))) {
             return;
         }
         UUID id = UUID.randomUUID();
         try {
-            Release release = new Release(id, origin, authority);
-            EncryptedTokenPayload encrypted = cipher.encrypt(new JSONObject()
-                .put("id", release.id.toString())
-                .put("origin", release.origin)
-                .put("authority", release.authority)
-                .toString());
+            Release release = new Release(id, origin, authority, revision);
+            JSONObject payload = new JSONObject().put("id", release.id.toString())
+                .put("origin", release.origin).put("authority", release.authority);
+            if (release.revision != null) {
+                payload.put("revision", release.revision);
+            }
+            EncryptedTokenPayload encrypted = cipher.encrypt(payload.toString());
             editor.putString(PREFIX + id, new JSONObject()
                 .put("ciphertext", encrypted.getCiphertext())
                 .put("iv", encrypted.getInitializationVector())
@@ -62,6 +69,18 @@ final class NativeAuthSessionReleaseJournal {
         append(editor, origin, authority);
         if (!editor.commit()) {
             throw new TokenStorageException("Unable to retain a deferred session release", null);
+        }
+    }
+
+    void requestAdoptionRelease(KeystoreTokenStorage.PendingMembershipRotation pending)
+        throws TokenStorageException {
+        SharedPreferences.Editor editor = preferences.edit();
+        append(editor, pending.origin(), pending.token(), null);
+        if (pending.candidate() != null) {
+            append(editor, pending.origin(), pending.candidate(), pending.revision());
+        }
+        if (!editor.commit()) {
+            throw new TokenStorageException("Unable to retain the native membership release", null);
         }
     }
 
@@ -105,10 +124,12 @@ final class NativeAuthSessionReleaseJournal {
                 envelope.getString("iv")
             )));
             UUID id = UUID.fromString(data.getString("id"));
-            if (data.length() != 3 || !key.equals(PREFIX + id)) {
+            boolean adoption = data.has("revision");
+            if (data.length() != (adoption ? 4 : 3) || !key.equals(PREFIX + id)) {
                 throw new IllegalArgumentException();
             }
-            return new Release(id, data.getString("origin"), data.getString("authority"));
+            return new Release(id, data.getString("origin"), data.getString("authority"),
+                adoption ? NativeAuthHttpClient.membershipUuid(data.get("revision")) : null);
         } catch (JSONException | IllegalArgumentException exception) {
             throw new TokenStorageException("Malformed deferred session release", null);
         }
@@ -118,8 +139,9 @@ final class NativeAuthSessionReleaseJournal {
         final UUID id;
         final String origin;
         final String authority;
+        final String revision;
 
-        private Release(UUID id, String origin, String authority) {
+        private Release(UUID id, String origin, String authority, String revision) {
             if (origin == null || !origin.equals(AndroidPushIdentityStorage.normalizeApiOrigin(origin))
                 || authority == null || authority.isBlank() || !authority.equals(authority.trim())
                 || authority.length() > AndroidPushIdentityStorage.MAX_AUTH_TOKEN_CHARACTERS) {
@@ -128,6 +150,7 @@ final class NativeAuthSessionReleaseJournal {
             this.id = id;
             this.origin = origin;
             this.authority = authority;
+            this.revision = revision;
         }
     }
 }

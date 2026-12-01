@@ -81,36 +81,64 @@ public class NativeAuthHttpClientTest {
     }
 
     @Test
-    public void membershipRotationUsesThePrivateNativeRouteAndReturnsOnlyValidatedContext()
-        throws Exception {
+    public void membershipAdoptionUsesOnlyDedicatedNativeOperations() throws Exception {
+        String revision = "b00dcc4f-9f7d-4602-8d55-09d99caa15fe";
         var wire = new JSONObject().put("token", "new-native-secret")
-            .put("membership_context", new JSONObject(MEMBERSHIP_CONTEXT));
+            .put("prepare_expires_at", "2026-12-01T10:02:00Z");
         StubHttpURLConnection[] observed = new StubHttpURLConnection[1];
         var client = new NativeAuthHttpClient(url -> {
-            observed[0] = new StubHttpURLConnection(
-                url, 200, null, wire.toString().getBytes(StandardCharsets.UTF_8), "application/json"
-            );
+            boolean preparation = url.getPath().equals("/v1/auth/token/membership-context");
+            boolean context = url.getPath().equals("/v1/auth/membership-context");
+            observed[0] = new StubHttpURLConnection(url, preparation || context ? 200 : 204, null,
+                (preparation ? wire.toString() : context ? MEMBERSHIP_CONTEXT : "").getBytes(StandardCharsets.UTF_8),
+                "application/json") {
+                @Override public String getHeaderField(String name) {
+                    return context && "SecPal-Adoption-Revision".equalsIgnoreCase(name)
+                        ? revision : super.getHeaderField(name);
+                }
+            };
             return observed[0];
         });
+        String origin = "https://api.secpal.dev";
         String selected = "0193c0c4-9c00-7000-8000-000000000001";
         var cancellation = new NativeAuthHttpClient.CancellationSignal();
-        var selection = client.selectMembership(
-            "https://api.secpal.dev", "old-native-secret", selected, cancellation
-        );
-        assertEquals("/v1/auth/token/membership-context", observed[0].getURL().getPath());
+        var context = client.readMembershipContext(origin, "old-native-secret", cancellation);
+        assertEquals(revision, context.revision());
+        assertFalse(context.context().toString().contains(revision));
+        String candidate = client.prepareMembership(origin, "old-native-secret", revision, selected, cancellation);
         assertEquals("PUT", observed[0].getRequestMethod());
         assertEquals("Bearer old-native-secret", observed[0].getRequestProperty("Authorization"));
-        assertEquals(selected, new JSONObject(new String(
-            observed[0].getWrittenRequestBody(), StandardCharsets.UTF_8
-        )).getString("membership_id"));
-        assertEquals("new-native-secret", selection.token());
-        assertFalse(selection.context().toString().contains("new-native-secret"));
-        assertThrows(JSONException.class, () -> client.selectMembership(
-            "https://api.secpal.dev", "old-native-secret", "0193c0c4-9c00-7000-8000-000000000002", cancellation
+        JSONObject body = new JSONObject(new String(observed[0].getWrittenRequestBody(), StandardCharsets.UTF_8));
+        assertEquals(selected, body.getString("membership_id"));
+        assertEquals(revision, body.getString("revision"));
+        assertEquals("new-native-secret", candidate);
+        client.confirmMembership(origin, candidate, revision, cancellation);
+        String adoptionPath = "/v1/auth/token/membership-context/adoptions/" + revision;
+        assertEquals(adoptionPath + "/confirm", observed[0].getURL().getPath());
+        assertEquals("POST", observed[0].getRequestMethod());
+        assertEquals("Bearer new-native-secret", observed[0].getRequestProperty("Authorization"));
+        client.cancelMembership(origin, candidate, revision, cancellation);
+        assertEquals(adoptionPath, observed[0].getURL().getPath());
+        assertEquals("DELETE", observed[0].getRequestMethod());
+        assertThrows(NativeAuthHttpException.class, () -> client.request(
+            origin, "old-native-secret", "PUT",
+            "/v1/auth/token/membership-context", "e30=", "application/json", "application/json"
         ));
         assertThrows(NativeAuthHttpException.class, () -> client.request(
-            "https://api.secpal.dev", "old-native-secret", "PUT",
-            "/v1/auth/token/membership-context", "e30=", "application/json", "application/json"
+            origin, candidate, "POST", adoptionPath + "/confirm", "", null, "application/json"
+        ));
+    }
+
+    @Test
+    public void rejectsAnImmediateMembershipAuthorityFromThePreparationEndpoint() throws Exception {
+        var wire = new JSONObject().put("token", "new-native-secret")
+            .put("membership_context", new JSONObject(MEMBERSHIP_CONTEXT));
+        var client = new NativeAuthHttpClient(url -> new StubHttpURLConnection(
+            url, 200, null, wire.toString().getBytes(StandardCharsets.UTF_8), "application/json"
+        ));
+        assertThrows(JSONException.class, () -> client.prepareMembership(
+            "https://api.secpal.dev", "old-native-secret", "b00dcc4f-9f7d-4602-8d55-09d99caa15fe",
+            "0193c0c4-9c00-7000-8000-000000000001", new NativeAuthHttpClient.CancellationSignal()
         ));
     }
 

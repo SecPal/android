@@ -167,10 +167,23 @@ class NativeAuthHttpClient {
 
     JSObject getMembershipContext(String baseUrl, String token, CancellationSignal cancellation)
         throws IOException, JSONException, NativeAuthHttpException {
-        return parseMembershipContext(sendJsonRequest(
-            baseUrl, "/v1/auth/membership-context", "GET", null, token, cancellation
-        ));
+        return readMembershipContext(baseUrl, token, cancellation).context();
     }
+
+    MembershipRead readMembershipContext(String baseUrl, String token, CancellationSignal cancellation)
+        throws IOException, JSONException, NativeAuthHttpException {
+        RequestResponse response = membershipRequest(
+            baseUrl, "/v1/auth/membership-context", "GET", null, token, cancellation
+        );
+        requireAdoptionStatus(response, 200);
+        String revision = response.getAdoptionRevision();
+        return new MembershipRead(
+            parseMembershipContext(new JSONObject(response.getResponseBodyAsString())),
+            revision == null ? null : membershipUuid(revision)
+        );
+    }
+
+    record MembershipRead(JSObject context, String revision) {}
 
     JSObject getMembershipUiAuthorization(String baseUrl, String token, CancellationSignal cancellation)
         throws IOException, JSONException, NativeAuthHttpException {
@@ -198,58 +211,64 @@ class NativeAuthHttpClient {
         return parseMembershipAuthorization(response, selected, resource, System.currentTimeMillis());
     }
 
-    MembershipSelection selectMembership(
-        String baseUrl, String token, String target, CancellationSignal cancellation
+    String prepareMembership(
+        String baseUrl, String token, String revision, String target, CancellationSignal cancellation
     ) throws IOException, JSONException, NativeAuthHttpException {
-        String requested = membershipUuid(target);
-        RequestResponse response = sendRequest(
-            baseUrl,
-            "/v1/auth/token/membership-context",
-            "PUT",
-            new JSONObject().put("membership_id", requested).toString().getBytes(StandardCharsets.UTF_8),
-            token,
-            "application/json",
-            "application/json",
-            null,
-            false,
-            NativeAuthRequestPolicy.ResponseKind.JSON,
-            MAX_DEDICATED_JSON_RESPONSE_BODY_BYTES,
-            cancellation
+        RequestResponse response = membershipRequest(
+            baseUrl, "/v1/auth/token/membership-context", "PUT",
+            new JSONObject().put("membership_id", membershipUuid(target)).put("revision", membershipUuid(revision)),
+            token, cancellation
         );
-        int status = response.getStatusCode();
-        if (status == 409 && "MEMBERSHIP_UNAVAILABLE".equals(
+        if (response.getStatusCode() == 409 && "MEMBERSHIP_UNAVAILABLE".equals(
             new JSONObject(response.getResponseBodyAsString()).opt("code")
         )) {
             throw new UnavailableMembershipException();
         }
-        if (status != 200) {
-            throw new NativeAuthHttpException("Android membership selection failed", status);
-        }
+        requireAdoptionStatus(response, 200);
         JSONObject body = new JSONObject(response.getResponseBodyAsString());
         Object value = body.get("token");
-        if (body.length() != 2 || !(value instanceof String replacement)
-            || replacement.isBlank() || !replacement.equals(replacement.trim()) || replacement.equals(token)
-            || replacement.length() > AndroidPushIdentityStorage.MAX_AUTH_TOKEN_CHARACTERS) {
-            throw new JSONException("Invalid Android membership credential rotation");
+        if (body.length() != 2 || !(value instanceof String candidate)
+            || candidate.isBlank() || !candidate.equals(candidate.trim()) || candidate.equals(token)
+            || candidate.length() > AndroidPushIdentityStorage.MAX_AUTH_TOKEN_CHARACTERS) {
+            throw new JSONException("Invalid Android membership candidate");
         }
-        JSObject context = parseMembershipContext(body.getJSONObject("membership_context"));
-        if (requested.equals(selectedMembership(context))) {
-            return new MembershipSelection(replacement, context);
-        }
-        throw new JSONException("Android membership rotation returned an unexpected selection");
+        membershipTimestamp(body.get("prepare_expires_at"));
+        return candidate;
     }
 
-    static final class MembershipSelection {
-        private final String token;
-        private final JSObject context;
+    void confirmMembership(String origin, String candidate, String revision, CancellationSignal cancellation)
+        throws IOException, JSONException, NativeAuthHttpException {
+        requireAdoptionStatus(membershipRequest(
+            origin, adoptionPath(revision) + "/confirm", "POST", null, candidate, cancellation
+        ), 204);
+    }
 
-        MembershipSelection(String token, JSObject context) {
-            this.token = token;
-            this.context = context;
+    void cancelMembership(String origin, String credential, String revision, CancellationSignal cancellation)
+        throws IOException, JSONException, NativeAuthHttpException {
+        requireAdoptionStatus(membershipRequest(
+            origin, adoptionPath(revision), "DELETE", null, credential, cancellation
+        ), 204);
+    }
+
+    private static String adoptionPath(String revision) throws JSONException {
+        return "/v1/auth/token/membership-context/adoptions/" + membershipUuid(revision);
+    }
+
+    private RequestResponse membershipRequest(
+        String origin, String path, String method, JSONObject body, String credential, CancellationSignal cancellation
+    ) throws IOException, NativeAuthHttpException {
+        return sendRequest(
+            origin, path, method, body == null ? null : body.toString().getBytes(StandardCharsets.UTF_8),
+            credential, "application/json", "application/json", null, false,
+            NativeAuthRequestPolicy.ResponseKind.JSON, MAX_DEDICATED_JSON_RESPONSE_BODY_BYTES, cancellation
+        );
+    }
+
+    private static void requireAdoptionStatus(RequestResponse response, int expected)
+        throws NativeAuthHttpException {
+        if (response.getStatusCode() != expected) {
+            throw new NativeAuthHttpException("Android membership adoption operation failed", response.getStatusCode());
         }
-
-        String token() { return token; }
-        JSObject context() { return context; }
     }
 
     static final class UnavailableMembershipException extends NativeAuthHttpException {
@@ -557,7 +576,9 @@ class NativeAuthHttpClient {
                 statusCode,
                 responseBody,
                 connection.getContentType(),
-                etag
+                etag,
+                "/v1/auth/membership-context".equals(path)
+                    ? connection.getHeaderField("SecPal-Adoption-Revision") : null
             );
         } catch (IOException exception) {
             if (exception instanceof NativeAuthCancelledException) {
@@ -762,7 +783,7 @@ class NativeAuthHttpClient {
         return JSObject.fromJSONObject(response);
     }
 
-    private static String selectedMembership(JSONObject context) throws JSONException {
+    static String selectedMembership(JSONObject context) throws JSONException {
         JSONArray members = context.getJSONArray("memberships");
         for (int index = 0; index < members.length(); index++) {
             JSONObject member = members.getJSONObject(index);
@@ -1171,13 +1192,17 @@ class NativeAuthHttpClient {
         private final byte[] responseBody;
         private final String contentType;
         private final String etag;
+        private final String adoptionRevision;
 
-        RequestResponse(int statusCode, byte[] responseBody, String contentType, String etag) {
+        RequestResponse(int statusCode, byte[] responseBody, String contentType, String etag, String adoptionRevision) {
             this.statusCode = statusCode;
             this.responseBody = responseBody;
             this.contentType = contentType;
             this.etag = etag;
+            this.adoptionRevision = adoptionRevision;
         }
+
+        String getAdoptionRevision() { return adoptionRevision; }
 
         String getEtag() { return etag; }
 

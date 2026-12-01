@@ -499,7 +499,8 @@ public class AndroidPushRevocationCoordinatorTest {
     ) {
         var rebind = new AndroidPushRebindCoordinator(storage, coordinator(), status -> {});
         return new NativeAuthDeferredSessionRelease(
-            storage.sessionReleaseJournal(), rebind::completeSessionRelease, logout
+            storage.sessionReleaseJournal(), rebind::completeSessionRelease, logout,
+            (origin, candidate, revision, cancellation) -> { throw new AssertionError("Unexpected adoption release"); }
         );
     }
 

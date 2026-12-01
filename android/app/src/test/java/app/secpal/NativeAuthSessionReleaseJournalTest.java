@@ -38,7 +38,7 @@ public class NativeAuthSessionReleaseJournalTest {
     private static final String ORIGIN = "https://tenant-a.secpal.dev";
 
     @Test
-    public void cancellingAFencedMembershipRotationInvalidatesWebViewBeforeDeferredLogout()
+    public void interruptedPreparationCancelsTheExactRevisionBeforeRestoringThePredecessor()
         throws Exception {
         var storage = new KeystoreTokenStorage(preferences(), new MemoryCipher());
         var push = new AndroidPushIdentityStorage(preferences(), new MemoryCipher(),
@@ -64,7 +64,8 @@ public class NativeAuthSessionReleaseJournalTest {
             }
         };
         var release = new NativeAuthDeferredSessionRelease(journal, rebind::completeSessionRelease,
-            (origin, authority, cancellation) -> events.add(origin + "/" + authority));
+            (origin, authority, cancellation) -> fail("An interrupted prepare must preserve the predecessor"),
+            (origin, candidate, revision, cancellation) -> fail("The candidate was never retained"));
         ReflectionHelpers.setField(plugin, "tokenStorage", storage);
         ReflectionHelpers.setField(plugin, "apiBaseUrl", ORIGIN);
         ReflectionHelpers.setField(plugin, "androidPushIdentityStorage", push);
@@ -76,9 +77,28 @@ public class NativeAuthSessionReleaseJournalTest {
                 return true;
             }
         });
+        String revision = "b00dcc4f-9f7d-4602-8d55-09d99caa15fe";
         ReflectionHelpers.setField(plugin, "httpClient", new NativeAuthHttpClient() {
             @Override
-            MembershipSelection selectMembership(String origin, String token, String target,
+            MembershipRead readMembershipContext(String origin, String token, CancellationSignal cancellation) {
+                return new MembershipRead(new JSObject(), revision);
+            }
+
+            @Override
+            JSObject getMembershipContext(String origin, String token, CancellationSignal cancellation) {
+                events.add("read:" + origin);
+                return new JSObject();
+            }
+
+            @Override
+            void cancelMembership(String origin, String token, String attempt, CancellationSignal cancellation) {
+                assertEquals(revision, attempt);
+                assertEquals("synthetic-previous-authority", token);
+                events.add("cancel:" + origin);
+            }
+
+            @Override
+            String prepareMembership(String origin, String token, String attempt, String target,
                 CancellationSignal cancellation) throws IOException {
                 selectionStarted.countDown();
                 try {
@@ -108,14 +128,48 @@ public class NativeAuthSessionReleaseJournalTest {
             assertTrue(executor.awaitIdleForTest(5, TimeUnit.SECONDS));
 
             assertEquals("REQUEST_CANCELLED", rejection.get());
-            assertEquals(List.of("nativeAuthLifecycleChanged:true", ORIGIN + "/synthetic-previous-authority"), events);
-            assertNull(storage.getToken());
+            assertEquals(List.of("cancel:" + ORIGIN, "read:" + ORIGIN), events);
+            assertEquals("synthetic-previous-authority", storage.getToken());
             assertNull(storage.pendingMembershipRotation());
             assertTrue(journal.pending().isEmpty());
         } finally {
             releaseSelection.countDown();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    public void logoutRetainsAnExactCandidateReleaseSeparatelyFromPredecessorPushTeardown() throws Exception {
+        var journal = new NativeAuthSessionReleaseJournal(preferences(), new MemoryCipher());
+        String old = "predecessor-for-adoption";
+        String candidate = "candidate-for-adoption";
+        String revision = "b00dcc4f-9f7d-4602-8d55-09d99caa15fe";
+        journal.requestAdoptionRelease(new KeystoreTokenStorage.PendingMembershipRotation(
+            ORIGIN, old, revision, "0193c0c4-9c00-7000-8000-000000000001", candidate, true
+        ));
+        List<String> operations = new ArrayList<>();
+        var release = new NativeAuthDeferredSessionRelease(journal,
+            (origin, token, signal) -> {
+                assertEquals(ORIGIN, origin);
+                assertEquals(old, token);
+                operations.add("push");
+                return true;
+            }, (origin, token, signal) -> {
+                assertEquals(ORIGIN, origin);
+                assertEquals(old, token);
+                operations.add("logout");
+            }, (origin, token, attempt, signal) -> {
+                assertEquals(ORIGIN, origin);
+                assertEquals(candidate, token);
+                assertEquals(revision, attempt);
+                operations.add("cancel");
+                throw new NativeAuthHttpException("Already rejected", 401);
+            });
+        release.drain(null, null, new NativeAuthHttpClient.CancellationSignal());
+        assertEquals(3, operations.size());
+        assertTrue(operations.indexOf("push") < operations.indexOf("logout"));
+        assertTrue(operations.contains("cancel"));
+        assertTrue(journal.pending().isEmpty());
     }
 
     @Test
@@ -186,7 +240,7 @@ public class NativeAuthSessionReleaseJournalTest {
                 throw new NativeAuthHttpException("Already rejected", 401);
             }
             throw new IOException("Retry");
-        });
+        }, (origin, candidate, revision, cancellation) -> fail("Unexpected adoption release"));
         assertTrue(releases.releases(otherOrigin, "synthetic-current-authority"));
         assertTrue(releases.releases(ORIGIN, "synthetic-current-authority"));
         assertFalse(releases.releases(otherOrigin, "unrelated-active-authority"));
@@ -216,13 +270,15 @@ public class NativeAuthSessionReleaseJournalTest {
         var cancel = new NativeAuthHttpClient.CancellationSignal();
         var afterRestart = new NativeAuthDeferredSessionRelease(journal,
             (origin, token, signal) -> { throw new TokenStorageException("fixture push key unavailable", null); },
-            (origin, token, signal) -> fail("An unresolved push release cannot revoke its bearer"));
+            (origin, token, signal) -> fail("An unresolved push release cannot revoke its bearer"),
+            (origin, candidate, revision, signal) -> fail("Unexpected adoption release"));
         afterRestart.drain(null, null, cancel);
         assertTrue(journal.contains(ORIGIN, authority));
 
         var afterPush = new NativeAuthDeferredSessionRelease(journal,
             (origin, token, signal) -> true,
-            (origin, token, signal) -> { throw new NativeAuthHttpException("fixture offline", 503); });
+            (origin, token, signal) -> { throw new NativeAuthHttpException("fixture offline", 503); },
+            (origin, candidate, revision, signal) -> fail("Unexpected adoption release"));
         afterPush.drain(null, null, cancel);
         assertTrue(journal.contains(ORIGIN, authority));
         var completed = new NativeAuthDeferredSessionRelease(journal,
@@ -231,7 +287,7 @@ public class NativeAuthSessionReleaseJournalTest {
                 assertEquals(ORIGIN, origin);
                 assertEquals(authority, token);
                 throw new NativeAuthHttpException("fixture bearer already revoked", 401);
-            });
+            }, (origin, candidate, revision, signal) -> fail("Unexpected adoption release"));
         completed.drain(null, null, cancel);
         assertTrue(journal.pending().isEmpty());
     }

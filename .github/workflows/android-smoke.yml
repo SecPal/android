@@ -101,7 +101,7 @@ jobs:
       SECPAL_WEBVIEW_DEVTOOLS_URL: http://127.0.0.1:9223/json/list
       SECPAL_WEBVIEW_TARGET_PATTERN: app\.secpal\.dev
       SMOKE_STEP_FILE: ${{ github.workspace }}/android-smoke-step.txt
-      SECPAL_SMOKE_API_SHA: b3694d9fbacf49dbafc71c959b74fed0243769f9
+      SECPAL_SMOKE_API_SHA: 1f2cf2d35a3f479c8c205e2d81b82244be688f11
 
     steps: &authenticated-journey
       - &checkout-android
