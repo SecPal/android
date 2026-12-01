@@ -74,4 +74,76 @@ transcripts according to the test environment's retention policy.
 Compilation of this probe and any synthetic test results are source
 evidence. The independent physical result gates the supported proof profile.
 
+## Local execution on 840G11
+
+Use the protected merge of [Android PR #718][work-app] and the signed
+qualification revision published by [Android #959][qualification]. The local
+Codex session obtains both exact commits before running. The runner verifies
+the Work merge and GitHub signature and records both source revisions in
+the resulting evidence. It builds from fresh Git archives and overlays
+only the reviewed instrumentation, using Node 26, JDK 21, the Android
+SDK platform 36 with build tools 36.0.0, Platform Tools, Python 3.11 or
+later, OpenSSL, Bash, Git, and authenticated GitHub CLI.
+
+Connect one authorized physical device by USB. Use Android 12 or later
+with Google-rooted hardware key attestation, supported model-property
+attestation and a locked bootloader running Verified Boot. Enable USB
+debugging, unlock the test device and accept the workstation's ADB prompt.
+Use a dedicated device on which neither Work APK is present in any Android
+user. The runner refuses to begin if either package already exists.
+
+After checking out the exact signed qualification revision and fetching
+the protected Work source, run the following command on 840G11. Keep
+`JAVA_HOME` and `ANDROID_SDK_ROOT` set to the accepted local toolchain.
+Choose an evidence path inside a private directory on the workstation.
+
+```bash
+work_sha=$(gh pr view 718 -R SecPal/android --json state,mergeCommit \
+  --jq 'select(.state == "MERGED") | .mergeCommit.oid')
+git fetch origin "$work_sha"
+bash scripts/work-qualification/run.bash /absolute/private/work-evidence.json "$work_sha"
+```
+
+The two APKs are `work-debug.apk` and `work-debug-androidTest.apk`. Both
+use a fresh local Work debug keystore generated in the disposable build
+directory by the existing Work Gradle task. APK identity, instrumentation
+target, signing certificate and artifact digests are verified before
+installation. The temporary keys and APKs are removed at exit. No
+production private signing key is needed. The same runner's
+`--prepare-only WORK_CANDIDATE_SHA` mode validates the local build and
+verifier without a device and produces preparation evidence only.
+
+The off-device verifier uses Google's Android Key Attestation library at
+`621149c4ebaeeea844d6f43098687c73c4d370a3` (v0.4) with its pinned Google
+trust anchors. The workstation obtains Google's current X.509 status list
+over HTTPS and rejects certificates listed as revoked or suspended.
+The verifier applies the exact app version and signer, generated P-256
+signing key, hardware security level, verified and locked boot, fresh
+enrollment challenge and hardware-attested device model. It rejects
+missing and altered certificates, a denied certificate, a different
+signer and a different enrollment challenge. The subsequent proof uses
+an independent short-lived challenge, an exact verifier-held context and
+the attested key. Negative tests cover invalid context, altered signature,
+another key, expiry and replay. [Android verification guidance][android]
+
+The local run removes the lab key through the instrumentation `discard`
+action, uninstalls the two APKs and verifies their removal. If evidence
+capture is interrupted, reconnect the same device, confirm no unrelated
+Work installation appeared, remove the trial's two packages, and rerun
+with a fresh build and challenge. Disable USB debugging and withdraw the
+workstation's ADB authorization after the trial if it was enabled only
+for this work.
+
+Return the bounded JSON summary to #959 for independent review. The
+adjacent `*.private.json` contains the certificate chain and protocol
+transcript for replay of the verification by an authorized reviewer.
+Both files are created with restrictive permissions. Keep the private
+copy on 840G11 or transfer it only through the approved private evidence
+channel. Do not attach it to the public issue or PR. Delete the private
+copy after accepted verification and according to its retention policy.
+The isolated trial does not enroll or approve a production endpoint.
+
 [adr]: https://github.com/SecPal/.github/blob/507472e82c1c1fc1ffeb113c694cb219354f08ad/docs/adr/20261002-client-trust-offline-recovery-adr026.md
+[work-app]: https://github.com/SecPal/android/pull/718
+[qualification]: https://github.com/SecPal/android/issues/959
+[android]: https://developer.android.com/privacy-and-security/security-key-attestation

@@ -9,6 +9,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
 
+import android.os.Build;
 import android.os.Bundle;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -71,6 +72,9 @@ public final class WorkEndpointHardwareQualificationTest {
     private static JSONObject enroll(KeyStore store, String alias, byte[] challenge)
         throws Exception {
         assertTrue("Enrollment challenge was already used", !store.containsAlias(alias));
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            throw new IllegalStateException("Work qualification requires Android 12 or later");
+        }
 
         KeyPairGenerator generator = KeyPairGenerator.getInstance(
             KeyProperties.KEY_ALGORITHM_EC,
@@ -81,6 +85,7 @@ public final class WorkEndpointHardwareQualificationTest {
                 .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
                 .setDigests(KeyProperties.DIGEST_SHA256)
                 .setAttestationChallenge(challenge)
+                .setDevicePropertiesAttestationIncluded(true)
                 .build()
         );
         generator.generateKeyPair();
