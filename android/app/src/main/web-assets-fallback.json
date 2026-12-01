@@ -532,7 +532,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "c250ce2365c912362e81c262279f00bbffc42f906b53210ef715467eff2661b8"
+      "sha256": "c93da7b39bb824357bf83c4baf3c2378b385940285f54ce4634658354942e5a9"
     },
     {
       "path": "logo-dark-128.png",
@@ -639,8 +639,8 @@
       "sha256": "84fae14aa8ff69c3074df0b113e64e431f2f3b1f5747b5613098177dd69529b2"
     },
     {
-      "path": "secpal-native-auth-bridge.3993a84607171b61dcdb57e313693e21e1ddfd9dc0775fb40e968247c31fbe8d.js",
-      "sha256": "3993a84607171b61dcdb57e313693e21e1ddfd9dc0775fb40e968247c31fbe8d"
+      "path": "secpal-native-auth-bridge.18fcca5e3349caef043be7458a06d778759de3847a8b68831ac2bf89a38cc60d.js",
+      "sha256": "18fcca5e3349caef043be7458a06d778759de3847a8b68831ac2bf89a38cc60d"
     },
     {
       "path": "sw.js",

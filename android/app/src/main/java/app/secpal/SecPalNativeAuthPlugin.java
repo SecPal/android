@@ -381,6 +381,21 @@ public class SecPalNativeAuthPlugin extends Plugin {
 
     @PluginMethod
     public void getCurrentUser(PluginCall call) {
+        readAuthenticatedResponse(call, httpClient::getCurrentUser);
+    }
+
+    @PluginMethod
+    public void getMembershipContext(PluginCall call) {
+        readAuthenticatedResponse(call, httpClient::getMembershipContext);
+    }
+
+    @FunctionalInterface
+    private interface AuthenticatedReader {
+        JSObject read(String origin, String token, NativeAuthHttpClient.CancellationSignal cancellation)
+            throws IOException, JSONException, NativeAuthHttpException;
+    }
+
+    private void readAuthenticatedResponse(PluginCall call, AuthenticatedReader reader) {
         if (!requireOnlyKeys(call)) {
             return;
         }
@@ -409,7 +424,7 @@ public class SecPalNativeAuthPlugin extends Plugin {
                     }
 
                     requireNetworkConnection();
-                    JSObject response = httpClient.getCurrentUser(origin, token, cancellation);
+                    JSObject response = reader.read(origin, token, cancellation);
                     taskExecutor.completeAuthenticated(requestId, () -> {
                         settleOnce(settled, () -> call.resolve(response));
                     });

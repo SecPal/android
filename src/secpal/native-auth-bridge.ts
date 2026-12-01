@@ -68,6 +68,17 @@ export interface AndroidPushRegistrationState {
   disabledError: AndroidPushRegistrationDisabledError | null;
 }
 
+export interface NativeMembershipContext {
+  preference: "ask" | "resume_last";
+  memberships: {
+    membership_id: string;
+    tenant_name: string;
+    status: "active" | "planned";
+    selected: boolean;
+    employee_id?: string;
+  }[];
+}
+
 export interface NativeAuthBridge {
   login(credentials: AuthCredentials): Promise<unknown>;
   loginWithPasskey?(): Promise<unknown>;
@@ -77,6 +88,7 @@ export interface NativeAuthBridge {
   ): Promise<NativePasskeyRegistrationCredential>;
   logout(): Promise<void>;
   getCurrentUser(): Promise<unknown>;
+  getMembershipContext(): Promise<NativeMembershipContext>;
   isNetworkAvailable(): Promise<boolean>;
   getAndroidPushRegistrationState(): Promise<AndroidPushRegistrationState>;
   request(
@@ -110,6 +122,7 @@ interface SecPalNativeAuthPlugin {
   }): Promise<{ credential: NativePasskeyRegistrationCredential }>;
   logout(): Promise<void>;
   getCurrentUser(): Promise<unknown>;
+  getMembershipContext(): Promise<NativeMembershipContext>;
   isNetworkAvailable(): Promise<{ available?: boolean }>;
   request(options: {
     requestId: string;
@@ -172,6 +185,9 @@ export function createNativeAuthBridge(): NativeAuthBridge {
     },
     getCurrentUser() {
       return secPalNativeAuthPlugin.getCurrentUser();
+    },
+    getMembershipContext() {
+      return secPalNativeAuthPlugin.getMembershipContext();
     },
     async isNetworkAvailable() {
       const result = await secPalNativeAuthPlugin.isNetworkAvailable();

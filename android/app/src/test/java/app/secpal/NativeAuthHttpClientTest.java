@@ -9,6 +9,7 @@ import android.util.Base64;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
@@ -29,6 +30,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -36,6 +38,47 @@ import org.robolectric.RobolectricTestRunner;
 
 @RunWith(RobolectricTestRunner.class)
 public class NativeAuthHttpClientTest {
+    private static final String MEMBERSHIP_CONTEXT = """
+        {"preference":"ask","memberships":[
+          {"membership_id":"0193c0c4-9c00-7000-8000-000000000001","tenant_name":"Active","status":"active","selected":true},
+          {"membership_id":"0193c0c4-9c00-7000-8000-000000000002","tenant_name":"Planned","status":"planned","selected":false}
+        ]}
+        """;
+
+    @Test
+    public void readsMembershipContextWithTheNativeBearerAtItsExactEndpoint() throws Exception {
+        StubHttpURLConnection[] observed = new StubHttpURLConnection[1];
+        var client = new NativeAuthHttpClient(url -> {
+            observed[0] = new StubHttpURLConnection(
+                url, 200, null, MEMBERSHIP_CONTEXT.getBytes(StandardCharsets.UTF_8), "application/json"
+            );
+            return observed[0];
+        });
+        var context = client.getMembershipContext(
+            "https://api.secpal.dev", "retained-native-secret", new NativeAuthHttpClient.CancellationSignal()
+        );
+        assertEquals("/v1/auth/membership-context", observed[0].getURL().getPath());
+        assertEquals("GET", observed[0].getRequestMethod());
+        assertEquals("Bearer retained-native-secret", observed[0].getRequestProperty("Authorization"));
+        assertEquals("ask", context.getString("preference"));
+        assertTrue(context.getJSONArray("memberships").getJSONObject(0).getBoolean("selected"));
+        assertFalse(context.toString().contains("retained-native-secret"));
+    }
+
+    @Test
+    public void rejectsCounterfeitMembershipAuthorityAndUnexpectedCredentialFields() throws Exception {
+        JSONObject plannedSelection = new JSONObject(MEMBERSHIP_CONTEXT);
+        plannedSelection.getJSONArray("memberships").getJSONObject(0).put("selected", false);
+        plannedSelection.getJSONArray("memberships").getJSONObject(1).put("selected", true);
+        JSONObject surplusCredential = new JSONObject(MEMBERSHIP_CONTEXT).put("token", "do-not-export");
+        JSONObject duplicate = new JSONObject(MEMBERSHIP_CONTEXT);
+        duplicate.getJSONArray("memberships").getJSONObject(1).put(
+            "membership_id", "0193c0c4-9c00-7000-8000-000000000001"
+        );
+        for (JSONObject response : new JSONObject[] {plannedSelection, surplusCredential, duplicate}) {
+            assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipContext(response));
+        }
+    }
 
     @Test
     public void snapshotValidatorAndConditionalEditStatusesCrossTheNativeTransportUnchanged() throws Exception {

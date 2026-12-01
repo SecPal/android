@@ -1543,6 +1543,24 @@
         throw error;
       }
     },
+    async getMembershipContext() {
+      await ensureRuntimeConfigured();
+      const generation = authState.nativeFetchGeneration;
+      const bootstrapEpoch = runtimeState.bootstrapEpoch;
+      if (nativeFetchSessionTransitions > 0) {
+        throw createNativeAuthLifecycleError("SESSION_INVALIDATED");
+      }
+
+      const result = await getPlugin().getMembershipContext();
+      if (
+        generation !== authState.nativeFetchGeneration ||
+        bootstrapEpoch !== runtimeState.bootstrapEpoch ||
+        nativeFetchSessionTransitions > 0
+      ) {
+        throw createNativeAuthLifecycleError("SESSION_INVALIDATED");
+      }
+      return result;
+    },
     async isNetworkAvailable() {
       const result = await getPlugin().isNetworkAvailable();
       return result && typeof result === "object" ? result.available === true : result === true;

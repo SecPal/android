@@ -747,6 +747,10 @@ describe("native auth bridge bootstrap injection", () => {
       }),
       logout: vi.fn().mockResolvedValue(undefined),
       getCurrentUser: vi.fn().mockResolvedValue({ id: 7 }),
+      getMembershipContext: vi.fn().mockResolvedValue({
+        preference: "ask",
+        memberships: [],
+      }),
       isNetworkAvailable: vi.fn().mockResolvedValue({ available: true }),
       isVaultDeviceBoundWrapperAvailable: vi
         .fn()
@@ -801,6 +805,8 @@ describe("native auth bridge bootstrap injection", () => {
 
     const bridge = sandbox.SecPalNativeAuthBridge as {
       login(credentials: { email: string; password: string }): Promise<unknown>;
+      logout(): Promise<void>;
+      getMembershipContext(): Promise<unknown>;
       setRuntimeBootstrap(bootstrap: Record<string, unknown>): Promise<string>;
       loginWithPasskey?(): Promise<unknown>;
       getPasskeyCapabilities?(): Promise<{
@@ -827,6 +833,10 @@ describe("native auth bridge bootstrap injection", () => {
       })
     );
     await bridge.login({ email: "worker@secpal.dev", password: "password123" });
+    await expect(bridge.getMembershipContext()).resolves.toEqual({
+      preference: "ask",
+      memberships: [],
+    });
     await expect(bridge.getPasskeyCapabilities?.()).resolves.toEqual({
       passkeysAvailable: true,
     });
@@ -888,6 +898,25 @@ describe("native auth bridge bootstrap injection", () => {
     });
     await expect(response.text()).resolves.toBe('{"ok":true}');
     expect(browserFetch).not.toHaveBeenCalled();
+
+    const membership = { preference: "ask", memberships: [] };
+    let finishRead!: (value: typeof membership) => void;
+    plugin.getMembershipContext.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishRead = resolve;
+        })
+    );
+    const olderContext = bridge.getMembershipContext();
+    const stale = expect(olderContext).rejects.toMatchObject({
+      code: "SESSION_INVALIDATED",
+    });
+    await vi.waitFor(() =>
+      expect(plugin.getMembershipContext).toHaveBeenCalledTimes(2)
+    );
+    await bridge.logout();
+    finishRead(membership);
+    await stale;
   });
 
   it("keeps the optional vault wrapper methods off the injected bridge when the native plugin does not support them", async () => {
