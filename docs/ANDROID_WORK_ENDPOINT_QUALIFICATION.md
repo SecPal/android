@@ -77,8 +77,8 @@ evidence. The independent physical result gates the supported proof profile.
 ## Local execution on 840G11
 
 Use the protected merge of [Android PR #718][work-app] and the signed
-qualification revision published by [Android #959][qualification]. The local
-Codex session obtains both exact commits before running. The runner verifies
+qualification revision published by [Android #959][qualification]. Obtain both
+exact commits before running. The runner verifies
 the Work merge and GitHub signature and records both source revisions in
 the resulting evidence. It builds from fresh Git archives and overlays
 only the reviewed instrumentation, using Node 26, JDK 21, the Android
