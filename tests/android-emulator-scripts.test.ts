@@ -883,6 +883,9 @@ echo Success
         | "install-write"
         | "install-write-always"
         | "install-write-with-tests"
+        | "api24-console-install"
+        | "api24-console-install-always"
+        | "api24-console-install-with-tests"
         | "instrumentation-crash"
         | "instrumentation-crash-always"
         | "instrumentation-crash-then-install-write"
@@ -1058,6 +1061,15 @@ if [[ -n "$attempt_failure_mode" ]]; then
     fi
     printf '%s\n' 'Failed to install split APK(s): [app-ctRegression.apk]'
     printf '%s\n' "Unknown failure: cmd: Can't find service: package"
+  elif [[ "$attempt_failure_mode" == api24-console-install* ]]; then
+    printf '%s\n' '[EmulatorConsole]: Failed to start Emulator console for 5570'
+    if [[ "$attempt_failure_mode" == *-with-tests ]]; then
+      printf '%s\n' 'Starting 1 tests on emulator-5570 - 7.0'
+    else
+      printf '%s\n' 'Starting 0 tests on emulator-5570 - 7.0'
+    fi
+    printf '%s\n' 'Failed to install split APK(s): [app-ctRegression.apk]'
+    printf '%s\n' 'Failed to install-write all apks'
   elif [[ "$attempt_failure_mode" == install-write* ]]; then
     if [[ "$attempt_failure_mode" == "install-write-with-tests" ]]; then
       printf '%s\n' 'Starting 1 tests on emulator-5570 - 17'
@@ -1237,6 +1249,32 @@ printf 'reboot:%s\n' "$*" >> "${recoveryEventPath}"
     expect(mixedRepositoryResponses.attempts).toBe(1);
     expect(mixedRepositoryResponses.reboots).toEqual([]);
     expect(mixedRepositoryResponses.waits).toEqual([]);
+
+    const api24TransportFailure = runScenario(24, "api24-console-install");
+    expect(api24TransportFailure.result.status).toBe(0);
+    expect(api24TransportFailure.recoveryEvents).toEqual([
+      "attempt:1",
+      "reboot:adb -s emulator-5570 reboot",
+      "wait:emulator-5570 60 24",
+      "attempt:2",
+    ]);
+
+    const persistentApi24TransportFailure = runScenario(
+      24,
+      "api24-console-install-always"
+    );
+    expect(persistentApi24TransportFailure.result.status).toBe(1);
+    expect(persistentApi24TransportFailure.attempts).toBe(2);
+    expect(persistentApi24TransportFailure.reboots).toHaveLength(1);
+    for (const mode of [
+      "api24-console-install-with-tests",
+      "install-write",
+    ] as const) {
+      const failure = runScenario(24, mode);
+      expect(failure.result.status).toBe(1);
+      expect(failure.attempts).toBe(1);
+      expect(failure.reboots).toEqual([]);
+    }
 
     const chainedApi37Failure = runScenario(
       37,
