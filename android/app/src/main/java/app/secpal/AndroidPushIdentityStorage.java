@@ -15,12 +15,15 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 final class AndroidPushIdentityStorage {
     static final String STATE_CIPHERTEXT_KEY = "android_push_state_ciphertext";
     static final String STATE_IV_KEY = "android_push_state_iv";
     static final String TOKEN_ROTATION_REQUIRED_KEY =
         "android_push_token_rotation_required";
+    static final String REBIND_GENERATION_KEY =
+        "android_push_rebind_generation";
     private static final String PREFERENCES_NAME = "secpal_native_auth";
     private static final int STATE_SCHEMA_VERSION = 1;
     private static final int MAX_PUSH_TOKEN_CHARACTERS = 4 * 1024;
@@ -252,10 +255,20 @@ final class AndroidPushIdentityStorage {
     static final class Snapshot {
         private final State state;
         private final boolean tokenRotationRequired;
+        private final long rebindGeneration;
 
         Snapshot(State state, boolean tokenRotationRequired) {
+            this(state, tokenRotationRequired, 0L);
+        }
+
+        Snapshot(
+            State state,
+            boolean tokenRotationRequired,
+            long rebindGeneration
+        ) {
             this.state = state;
             this.tokenRotationRequired = tokenRotationRequired;
+            this.rebindGeneration = rebindGeneration;
         }
 
         State state() {
@@ -264,6 +277,19 @@ final class AndroidPushIdentityStorage {
 
         boolean tokenRotationRequired() {
             return tokenRotationRequired;
+        }
+
+        /**
+         * Identifies the staged transition this snapshot observed.
+         *
+         * <p>The counter advances on every staging and on every clear, and never
+         * resets, so a transition staged again for the same target is a different
+         * generation and clearing the identity permanently invalidates handles
+         * that outlived it. Comparing it distinguishes a restaged transaction
+         * from an older handle describing the same origin and installation.</p>
+         */
+        long rebindGeneration() {
+            return rebindGeneration;
         }
 
         boolean canApplyRegistrationResponseTo(Snapshot current) {
@@ -279,6 +305,9 @@ final class AndroidPushIdentityStorage {
     private final TokenCipher cipher;
     private final InstallationIdFactory installationIdFactory;
     private final Clock clock;
+    private final Object registrationTransition = new Object();
+    // Accessed only within withRegistrationTransition.
+    private Object localRebindOwner;
 
     AndroidPushIdentityStorage(Context context) {
         this(
@@ -304,6 +333,30 @@ final class AndroidPushIdentityStorage {
         this.clock = clock;
     }
 
+    /**
+     * Coordinates registration and credential transitions for this storage owner.
+     * The separate monitor lets token updates and snapshots proceed during I/O.
+     */
+    <T> T withRegistrationTransition(Supplier<T> operation) {
+        synchronized (registrationTransition) {
+            return operation.get();
+        }
+    }
+
+    boolean hasLocalRebind() {
+        return localRebindOwner != null;
+    }
+
+    void holdLocalRebind(Object owner) {
+        localRebindOwner = owner;
+    }
+
+    void releaseLocalRebind(Object owner) {
+        if (localRebindOwner == owner) {
+            localRebindOwner = null;
+        }
+    }
+
     synchronized State bindRuntime(String apiOrigin, int metadataRevision)
         throws TokenStorageException {
         return bindRuntime(apiOrigin, metadataRevision, null);
@@ -314,6 +367,19 @@ final class AndroidPushIdentityStorage {
         int metadataRevision,
         String previousAuthToken
     ) throws TokenStorageException {
+        return bindRuntime(apiOrigin, metadataRevision, previousAuthToken, null);
+    }
+
+    /**
+     * Binds the runtime, applying only while the binding still matches
+     * {@code expected}. See {@link #requireUnchangedBinding}.
+     */
+    synchronized State bindRuntime(
+        String apiOrigin,
+        int metadataRevision,
+        String previousAuthToken,
+        Snapshot expected
+    ) throws TokenStorageException {
         String normalizedOrigin = requireApiOrigin(apiOrigin);
         if (metadataRevision <= 0) {
             throw new TokenStorageException(
@@ -322,7 +388,9 @@ final class AndroidPushIdentityStorage {
             );
         }
 
-        State current = load();
+        Snapshot currentSnapshot = snapshot();
+        State current = currentSnapshot.state();
+        requireUnchangedBinding(expected, currentSnapshot);
         if (current != null
             && normalizedOrigin.equals(current.apiOrigin())
             && metadataRevision == current.metadataRevision()) {
@@ -392,11 +460,25 @@ final class AndroidPushIdentityStorage {
         String nextApiOrigin,
         String previousAuthToken
     ) throws TokenStorageException {
+        prepareRuntimeRebind(nextApiOrigin, previousAuthToken, null);
+    }
+
+    /**
+     * Stages a runtime rebind, applying only while the binding still matches
+     * {@code expected}. See {@link #requireUnchangedBinding}.
+     */
+    synchronized Snapshot prepareRuntimeRebind(
+        String nextApiOrigin,
+        String previousAuthToken,
+        Snapshot expected
+    ) throws TokenStorageException {
         String normalizedOrigin = requireApiOrigin(nextApiOrigin);
-        State current = load();
+        Snapshot currentSnapshot = snapshot();
+        State current = currentSnapshot.state();
+        requireUnchangedBinding(expected, currentSnapshot);
         if (current == null
             || !current.hasServerRegistration()) {
-            return;
+            return currentSnapshot;
         }
         if (current.hasPendingRevocation()) {
             throw new TokenStorageException(
@@ -428,7 +510,13 @@ final class AndroidPushIdentityStorage {
             normalizedAuthToken,
             current.isReconfigurationRequired()
         );
-        save(prepared);
+        long stagedGeneration = currentSnapshot.rebindGeneration() + 1L;
+        save(prepared, false, false, stagedGeneration);
+        return new Snapshot(
+            prepared,
+            currentSnapshot.tokenRotationRequired(),
+            stagedGeneration
+        );
     }
 
     synchronized void prepareRuntimeReset(String authToken)
@@ -544,7 +632,26 @@ final class AndroidPushIdentityStorage {
         boolean revokeAuthentication
     )
         throws TokenStorageException {
-        State current = load();
+        return retainCurrentRegistrationForRevocation(
+            authToken,
+            revokeAuthentication,
+            null
+        );
+    }
+
+    /**
+     * Retains the current registration for revocation, applying only while the
+     * binding still matches {@code expected}. See {@link #requireUnchangedBinding}.
+     */
+    synchronized State retainCurrentRegistrationForRevocation(
+        String authToken,
+        boolean revokeAuthentication,
+        Snapshot expected
+    )
+        throws TokenStorageException {
+        Snapshot currentSnapshot = snapshot();
+        State current = currentSnapshot.state();
+        requireUnchangedBinding(expected, currentSnapshot);
         if (current == null || !current.hasServerRegistration()) {
             return current;
         }
@@ -646,17 +753,27 @@ final class AndroidPushIdentityStorage {
         return retained;
     }
 
-    synchronized void cancelPreparedRuntimeRebind(String expectedApiOrigin)
-        throws TokenStorageException {
-        State current = load();
-        if (current == null
-            || !current.hasPendingRebind()
-            || !current.pendingRebindApiOrigin().equals(
-                requireApiOrigin(expectedApiOrigin)
-            )) {
-            return;
+    /** Cancels only the staging still owned by the validated snapshot. */
+    synchronized boolean cancelPreparedRuntimeRebind(
+        String expectedApiOrigin,
+        Snapshot expected
+    ) throws TokenStorageException {
+        Snapshot observed = snapshot();
+        State current = observed.state();
+        State previous = expected.state();
+        boolean wasPending = previous != null && previous.hasPendingRebind();
+        boolean isPending = current != null && current.hasPendingRebind();
+        if (!sameSnapshotBinding(expected, observed) || wasPending != isPending) {
+            return false;
+        }
+        if (!isPending) {
+            return true;
+        }
+        if (!current.pendingRebindApiOrigin().equals(requireApiOrigin(expectedApiOrigin))) {
+            return false;
         }
         save(withoutPendingRebind(current));
+        return true;
     }
 
     synchronized State recordToken(
@@ -1049,7 +1166,15 @@ final class AndroidPushIdentityStorage {
     }
 
     synchronized Snapshot snapshot() throws TokenStorageException {
-        return new Snapshot(load(), requiresTokenRotation());
+        return new Snapshot(load(), requiresTokenRotation(), rebindGeneration());
+    }
+
+    private long rebindGeneration() {
+        try {
+            return preferences.getLong(REBIND_GENERATION_KEY, 0L);
+        } catch (ClassCastException exception) {
+            return 0L;
+        }
     }
 
     synchronized void clear() throws TokenStorageException {
@@ -1057,6 +1182,7 @@ final class AndroidPushIdentityStorage {
             .remove(STATE_CIPHERTEXT_KEY)
             .remove(STATE_IV_KEY)
             .remove(TOKEN_ROTATION_REQUIRED_KEY)
+            .putLong(REBIND_GENERATION_KEY, rebindGeneration() + 1L)
             .commit()) {
             throw new TokenStorageException(
                 "Failed to clear Android push identity",
@@ -1118,11 +1244,23 @@ final class AndroidPushIdentityStorage {
         boolean completeTokenRotation,
         boolean requireTokenRotation
     ) throws TokenStorageException {
+        save(state, completeTokenRotation, requireTokenRotation, null);
+    }
+
+    private void save(
+        State state,
+        boolean completeTokenRotation,
+        boolean requireTokenRotation,
+        Long stagedGeneration
+    ) throws TokenStorageException {
         try {
             EncryptedTokenPayload encrypted = cipher.encrypt(state.toJson().toString());
             SharedPreferences.Editor editor = preferences.edit()
                 .putString(STATE_CIPHERTEXT_KEY, encrypted.getCiphertext())
                 .putString(STATE_IV_KEY, encrypted.getInitializationVector());
+            if (stagedGeneration != null) {
+                editor.putLong(REBIND_GENERATION_KEY, stagedGeneration);
+            }
             if (completeTokenRotation) {
                 editor.remove(TOKEN_ROTATION_REQUIRED_KEY);
             } else if (requireTokenRotation) {
@@ -1161,6 +1299,39 @@ final class AndroidPushIdentityStorage {
         }
     }
 
+    /**
+     * Fails unless the durable binding still matches what the caller validated.
+     *
+     * <p>Every transition that acts on a caller credential validates it against a
+     * loaded state and then mutates a state this class reloads. Without this
+     * check the two can differ, and the credential of one binding would be
+     * retained for another. A {@code null} expectation means the caller has none,
+     * which is only true for the initial binding.</p>
+     */
+    private void requireUnchangedBinding(Snapshot expected, Snapshot current)
+        throws TokenStorageException {
+        if (expected == null) {
+            return;
+        }
+        if (!sameSnapshotBinding(expected, current)) {
+            throw new TokenStorageException(
+                "Android push runtime binding changed before the transition applied",
+                new IllegalStateException("runtimeBinding")
+            );
+        }
+    }
+
+    private static boolean sameSnapshotBinding(Snapshot expected, Snapshot current) {
+        return expected.rebindGeneration() == current.rebindGeneration()
+            && sameBinding(expected.state(), current.state());
+    }
+
+    /** An absent binding matches an absent binding; see {@link #requireUnchangedBinding}. */
+    private static boolean sameBinding(State left, State right) {
+        return (left == null && right == null)
+            || sameRegistrationBinding(left, right);
+    }
+
     private static boolean sameRegistrationBinding(State left, State right) {
         return left != null
             && right != null
@@ -1187,6 +1358,15 @@ final class AndroidPushIdentityStorage {
             null,
             current.isReconfigurationRequired()
         );
+    }
+
+    /** Returns the canonical origin, or {@code null} when it is not a bare HTTPS origin. */
+    static String normalizeApiOrigin(String value) {
+        try {
+            return requireApiOrigin(value);
+        } catch (TokenStorageException exception) {
+            return null;
+        }
     }
 
     private static String requireApiOrigin(String value) throws TokenStorageException {
