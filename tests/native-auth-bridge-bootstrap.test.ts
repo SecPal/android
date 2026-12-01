@@ -918,6 +918,30 @@ describe("native auth bridge bootstrap injection", () => {
     const membershipId = "0193c0c4-9c00-7000-8000-000000000001";
     await bridge.selectMembership(membershipId);
     expect(plugin.selectMembership).toHaveBeenCalledWith({ membershipId });
+    const selected = { preference: "ask", memberships: [] };
+    const competingId = "0193c0c4-9c00-7000-8000-000000000002";
+    let finishSelection!: (value: typeof selected) => void;
+    plugin.selectMembership.mockImplementation(({ membershipId: requested }) =>
+      requested === competingId
+        ? Promise.reject(
+            Object.assign(new Error("Busy"), { code: "NATIVE_AUTH_BUSY" })
+          )
+        : new Promise((resolve) => {
+            finishSelection = resolve;
+          })
+    );
+    const firstSelection = expect(
+      bridge.selectMembership(membershipId)
+    ).resolves.toEqual(selected);
+    await vi.waitFor(() =>
+      expect(plugin.selectMembership).toHaveBeenCalledTimes(2)
+    );
+    await expect(bridge.selectMembership(competingId)).rejects.toMatchObject({
+      code: "NATIVE_AUTH_BUSY",
+    });
+    finishSelection(selected);
+    await firstSelection;
+    expect(plugin.selectMembership).toHaveBeenCalledTimes(2);
     await expect(bridge.getMembershipUiAuthorization()).resolves.toEqual({
       authorization: null,
     });

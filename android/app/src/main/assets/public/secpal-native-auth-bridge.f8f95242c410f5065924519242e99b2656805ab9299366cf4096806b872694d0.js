@@ -1575,6 +1575,9 @@
     },
     async selectMembership(membershipId) {
       await ensureRuntimeConfigured();
+      if (nativeFetchSessionTransitions > 0) {
+        throw createNativeAuthBusyError();
+      }
       const bootstrapEpoch = runtimeState.bootstrapEpoch;
       beginNativeFetchSessionTransition();
       const generation = authState.nativeFetchGeneration;

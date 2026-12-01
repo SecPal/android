@@ -6,11 +6,14 @@ package app.secpal;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+
+import com.getcapacitor.JSObject;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -18,15 +21,57 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
+import org.robolectric.util.ReflectionHelpers;
 
 @RunWith(RobolectricTestRunner.class)
 public class NativeAuthSessionReleaseJournalTest {
     private static final String ORIGIN = "https://tenant-a.secpal.dev";
+
+    @Test
+    public void recoveringAnInterruptedMembershipRotationInvalidatesWebViewBeforeDeferredLogout()
+        throws Exception {
+        var storage = new KeystoreTokenStorage(preferences(), new MemoryCipher());
+        var push = new AndroidPushIdentityStorage(preferences(), new MemoryCipher(),
+            () -> UUID.randomUUID().toString(), System::currentTimeMillis);
+        var rebind = new AndroidPushRebindCoordinator(push,
+            new AndroidPushRevocationCoordinator(push, null, status -> {}), status -> {});
+        var journal = new NativeAuthSessionReleaseJournal(preferences(), new MemoryCipher());
+        List<String> events = new ArrayList<>();
+        var plugin = new SecPalNativeAuthPlugin() {
+            @Override
+            protected void notifyListeners(String event, JSObject payload, boolean retained) {
+                if (payload.optBoolean("sessionInvalidated")) {
+                    events.add(event + ":" + retained);
+                }
+            }
+        };
+        var release = new NativeAuthDeferredSessionRelease(journal, rebind::completeSessionRelease,
+            (origin, authority, cancellation) -> events.add(origin + "/" + authority));
+        ReflectionHelpers.setField(plugin, "tokenStorage", storage);
+        ReflectionHelpers.setField(plugin, "androidPushRebindCoordinator", rebind);
+        ReflectionHelpers.setField(plugin, "deferredSessionRelease", release);
+        NativeAuthTaskExecutor executor = ReflectionHelpers.getField(plugin, "taskExecutor");
+
+        try {
+            storage.saveToken("synthetic-previous-authority");
+            storage.beginMembershipRotation(ORIGIN, "synthetic-previous-authority");
+            ReflectionHelpers.callInstanceMethod(plugin, "retryDeferredSessionRelease");
+            assertTrue(executor.awaitIdleForTest(5, TimeUnit.SECONDS));
+
+            assertEquals(List.of("nativeAuthLifecycleChanged:true", ORIGIN + "/synthetic-previous-authority"), events);
+            assertNull(storage.getToken());
+            assertNull(storage.pendingMembershipRotation());
+            assertTrue(journal.pending().isEmpty());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
 
     @Test
     public void completionUsesOneEditAndAcknowledgementOnlyRemovesItsOwnRelease() throws Exception {

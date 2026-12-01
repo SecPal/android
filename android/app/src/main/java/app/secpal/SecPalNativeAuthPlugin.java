@@ -184,7 +184,7 @@ public class SecPalNativeAuthPlugin extends Plugin {
             try {
                 try {
                     if (!taskExecutor.completeAuthenticatedMutation(
-                        DEFERRED_SESSION_RELEASE_REQUEST, this::retainInterruptedMembershipRotation
+                        DEFERRED_SESSION_RELEASE_REQUEST, () -> retainInterruptedMembershipRotation(true)
                     )) {
                         return;
                     }
@@ -728,7 +728,7 @@ public class SecPalNativeAuthPlugin extends Plugin {
 
                     AtomicBoolean replacementSucceeded = new AtomicBoolean(false);
                     if (!taskExecutor.completeAuthenticatedMutation(requestId, () -> {
-                        retainInterruptedMembershipRotation();
+                        retainInterruptedMembershipRotation(false);
                         if (originChanged
                             || (previousPushRuntime != null
                                 && !previousPushRuntime.sameRegistrationConfiguration(nextPushRuntime))) {
@@ -871,7 +871,7 @@ public class SecPalNativeAuthPlugin extends Plugin {
             0,
             () -> {
                 try {
-                    if (!taskExecutor.completeAuthenticatedMutation(requestId, this::retainInterruptedMembershipRotation)) {
+                    if (!taskExecutor.completeAuthenticatedMutation(requestId, () -> retainInterruptedMembershipRotation(false))) {
                         return;
                     }
                     String tokenForServerRevocation = readStoredTokenForRuntimeMutation(tokenStorage);
@@ -1628,16 +1628,22 @@ public class SecPalNativeAuthPlugin extends Plugin {
         return deferredSessionRelease.releases(origin, authority) ? null : authority;
     }
 
-    private void retainInterruptedMembershipRotation() throws TokenStorageException {
+    private void retainInterruptedMembershipRotation(boolean notifyRetirement) throws TokenStorageException {
         var interrupted = tokenStorage.pendingMembershipRotation();
         if (interrupted != null) {
-            deferredSessionRelease.request(interrupted.origin(), interrupted.token());
-            tokenStorage.clearToken();
+            try {
+                deferredSessionRelease.request(interrupted.origin(), interrupted.token());
+                tokenStorage.clearToken();
+            } finally {
+                if (notifyRetirement) {
+                    notifySessionInvalidated();
+                }
+            }
         }
     }
 
     private void replaceNativeCredential(String origin, String replacement) throws TokenStorageException {
-        retainInterruptedMembershipRotation();
+        retainInterruptedMembershipRotation(false);
         String previous = tokenStorage.getToken();
         if (!Objects.equals(previous, replacement)) {
             androidPushIdentityStorage.retireRegistrationForSession(origin, previous, false);
@@ -2382,10 +2388,14 @@ public class SecPalNativeAuthPlugin extends Plugin {
                 Logger.warn("Android authenticated push teardown remains pending");
             }
             completion.run();
-            JSObject state = new JSObject();
-            state.put("sessionInvalidated", true);
-            notifyListeners(NATIVE_AUTH_LIFECYCLE_CHANGED_EVENT, state, true);
+            notifySessionInvalidated();
         });
+    }
+
+    private void notifySessionInvalidated() {
+        JSObject state = new JSObject();
+        state.put("sessionInvalidated", true);
+        notifyListeners(NATIVE_AUTH_LIFECYCLE_CHANGED_EVENT, state, true);
     }
 
     private void requireNetworkConnection() throws NetworkUnavailableException {
