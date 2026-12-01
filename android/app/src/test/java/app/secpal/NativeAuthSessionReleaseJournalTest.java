@@ -86,23 +86,25 @@ public class NativeAuthSessionReleaseJournalTest {
         journal.append(retiring, ORIGIN, "synthetic-expired-authority");
         journal.append(retiring, otherOrigin, "synthetic-retry-authority");
         journal.append(retiring, otherOrigin, "synthetic-current-authority");
+        journal.append(retiring, ORIGIN, "synthetic-current-authority");
         assertTrue(retiring.commit());
         List<String> sent = new ArrayList<>();
         var releases = new NativeAuthDeferredSessionRelease(journal, (origin, authority, cancellation) -> {
             sent.add(origin + "/" + authority);
-            if (authority.equals("synthetic-expired-authority")) {
+            if (origin.equals(ORIGIN)) {
                 throw new NativeAuthHttpException("Already rejected", 401);
             }
             throw new IOException("Retry");
         });
         assertTrue(releases.releases(otherOrigin, "synthetic-current-authority"));
-        assertFalse(releases.releases(ORIGIN, "synthetic-current-authority"));
+        assertTrue(releases.releases(ORIGIN, "synthetic-current-authority"));
         assertFalse(releases.releases(otherOrigin, "unrelated-active-authority"));
 
-        releases.drain("synthetic-current-authority", new NativeAuthHttpClient.CancellationSignal());
+        releases.drain(otherOrigin, "synthetic-current-authority", new NativeAuthHttpClient.CancellationSignal());
 
-        assertEquals(2, sent.size());
+        assertEquals(3, sent.size());
         assertTrue(sent.contains(ORIGIN + "/synthetic-expired-authority"));
+        assertTrue(sent.contains(ORIGIN + "/synthetic-current-authority"));
         assertTrue(sent.contains(otherOrigin + "/synthetic-retry-authority"));
         assertEquals(2, journal.pending().size());
         assertFalse(journal.pending().stream()

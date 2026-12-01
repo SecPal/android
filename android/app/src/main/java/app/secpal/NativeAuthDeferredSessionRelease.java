@@ -27,13 +27,13 @@ final class NativeAuthDeferredSessionRelease {
             .anyMatch(release -> release.origin.equals(origin) && release.authority.equals(authority));
     }
 
-    void drain(String activeAuthority, NativeAuthHttpClient.CancellationSignal cancellation)
+    void drain(String activeOrigin, String activeAuthority, NativeAuthHttpClient.CancellationSignal cancellation)
         throws TokenStorageException {
         for (NativeAuthSessionReleaseJournal.Release release : journal.pending()) {
             if (cancellation.isCancelled()) {
                 return;
             }
-            if (release.authority.equals(activeAuthority)) {
+            if (release.origin.equals(activeOrigin) && release.authority.equals(activeAuthority)) {
                 continue;
             }
             try {

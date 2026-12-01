@@ -1473,16 +1473,37 @@ public class SecPalNativeAuthPluginTest {
     }
 
     @Test
-    public void nativeLogoutClearsTheCredentialWithoutWaitingForPushCleanup() {
+    public void nativeLogoutClearsTheCredentialAfterPushRetirementWithoutWaitingForCleanup() {
         List<String> events = new ArrayList<>();
         RecordingTokenStorage tokenStorage = new RecordingTokenStorage(
             "stored-token",
             events
         );
 
-        SecPalNativeAuthPlugin.clearNativeCredentialForLogout(tokenStorage);
+        assertTrue(SecPalNativeAuthPlugin.retirePushAndClearNativeCredentialForLogout(
+            tokenStorage, () -> {
+                events.add("retire-push");
+                return true;
+            }
+        ));
 
-        assertEquals(Arrays.asList("clear-token"), events);
+        assertEquals(Arrays.asList("retire-push", "clear-token"), events);
+        assertNull(tokenStorage.token);
+    }
+
+    @Test
+    public void nativeLogoutClearsTheCredentialWhenPushRetirementCannotBePersisted() {
+        List<String> events = new ArrayList<>();
+        RecordingTokenStorage tokenStorage = new RecordingTokenStorage("stored-token", events);
+
+        assertFalse(SecPalNativeAuthPlugin.retirePushAndClearNativeCredentialForLogout(
+            tokenStorage, () -> {
+                events.add("retire-push");
+                throw new TokenStorageException("Push cleanup storage unavailable", null);
+            }
+        ));
+
+        assertEquals(Arrays.asList("retire-push", "clear-token"), events);
         assertNull(tokenStorage.token);
     }
 

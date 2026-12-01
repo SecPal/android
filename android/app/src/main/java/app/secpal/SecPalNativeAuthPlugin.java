@@ -63,6 +63,11 @@ public class SecPalNativeAuthPlugin extends Plugin {
             throws IOException, JSONException, NativeAuthHttpException;
     }
 
+    @FunctionalInterface
+    interface PushRegistrationRetirement {
+        boolean retire() throws TokenStorageException;
+    }
+
     private TokenStorage tokenStorage;
     private KeystoreVaultRootKeyWrapper vaultRootKeyWrapper;
     private NativeAuthHttpClient httpClient;
@@ -182,7 +187,7 @@ public class SecPalNativeAuthPlugin extends Plugin {
                     invalidateAuthenticationRequest(DEFERRED_SESSION_RELEASE_REQUEST, cancellation, () -> {});
                     authority = tokenStorage.getToken();
                 }
-                deferredSessionRelease.drain(authority, cancellation);
+                deferredSessionRelease.drain(apiBaseUrl, authority, cancellation);
                 if (authority != null && !cancellation.isCancelled()) {
                     refreshPushToken();
                 }
@@ -870,9 +875,13 @@ public class SecPalNativeAuthPlugin extends Plugin {
 
                     AtomicBoolean deferredLogout = new AtomicBoolean(false);
                     if (!taskExecutor.completeAuthenticatedMutation(requestId, () -> {
-                        deferredLogout.set(androidPushIdentityStorage.retireRegistrationForSession(
-                            apiBaseUrl, token, true
+                        deferredLogout.set(retirePushAndClearNativeCredentialForLogout(
+                            tokenStorage,
+                            () -> androidPushIdentityStorage.retireRegistrationForSession(
+                                apiBaseUrl, token, true
+                            )
                         ));
+                        localCredentialCleared.set(true);
                     })) {
                         return;
                     }
@@ -880,12 +889,6 @@ public class SecPalNativeAuthPlugin extends Plugin {
                         androidPushRuntimeManager.deleteToken();
                     } catch (RuntimeException exception) {
                         Logger.warn("Android push token deletion remains pending");
-                    }
-                    if (!taskExecutor.completeAuthenticatedMutation(requestId, () -> {
-                        clearNativeCredentialForLogout(tokenStorage);
-                        localCredentialCleared.set(true);
-                    })) {
-                        return;
                     }
                     if (!deferredLogout.get()) {
                         try {
@@ -2006,8 +2009,18 @@ public class SecPalNativeAuthPlugin extends Plugin {
         }
     }
 
-    static void clearNativeCredentialForLogout(TokenStorage tokenStorage) {
-        tokenStorage.clearToken();
+    static boolean retirePushAndClearNativeCredentialForLogout(
+        TokenStorage tokenStorage,
+        PushRegistrationRetirement retirement
+    ) {
+        try {
+            return retirement.retire();
+        } catch (TokenStorageException exception) {
+            // Without a confirmed retained registration, attempt server logout directly.
+            return false;
+        } finally {
+            tokenStorage.clearToken();
+        }
     }
 
     static boolean restoreRuntimeBootstrapPersistenceSynchronously(
