@@ -17,33 +17,38 @@ build_tools="$sdk/build-tools/36.0.0"
 work_commit=''
 evidence=''
 prepare_only=false
+usage() {
+  printf '%s\n' 'Usage: run.bash EVIDENCE_PATH PROTECTED_WORK_SHA SIGNED_QUALIFICATION_SHA' \
+    '       run.bash --prepare-only WORK_CANDIDATE_SHA' >&2
+  exit 2
+}
 case "$#" in
   2)
-    if [[ "$1" == '--prepare-only' ]]; then
-      prepare_only=true
-      work_commit="$2"
-    else
-      evidence=$(realpath -m -- "$1")
-      work_commit="$2"
-    fi
+    [[ "$1" == '--prepare-only' ]] || usage
+    prepare_only=true
+    work_commit="$2"
     ;;
-  *)
-    printf '%s\n' 'Usage: run.bash EVIDENCE_PATH PROTECTED_WORK_SHA' \
-      '       run.bash --prepare-only WORK_CANDIDATE_SHA' >&2
-    exit 2
+  3)
+    evidence=$(realpath -m -- "$1")
+    work_commit="$2"
+    expected_harness="$3"
     ;;
+  *) usage ;;
 esac
 [[ "$work_commit" =~ ^[0-9a-f]{40}$ ]]
 git -C "$repo" cat-file -e "$work_commit^{commit}"
 test -z "$(git -C "$repo" status --porcelain -- android/work/src/androidTest scripts/work-qualification)"
 if [[ "$prepare_only" == false ]]; then
+  step=qualification_revision
+  [[ "$expected_harness" =~ ^[0-9a-f]{40}$ && "$harness" == "$expected_harness" ]]
+  test "$(gh api "repos/SecPal/android/commits/$harness" --jq .commit.verification.verified)" = true
   step=protected_work_revision
   candidate=$(gh pr view 718 -R SecPal/android --json state,mergeCommit --jq 'select(.state == "MERGED") | .mergeCommit.oid')
   test "$work_commit" = "$candidate"
   test "$(gh api "repos/SecPal/android/commits/$work_commit" --jq .commit.verification.verified)" = true
 fi
 step=qualification_toolchain
-"$java" -version 2>&1 | rg -q 'version "21([."]|$)'
+"$java" -version 2>&1 | grep -E 'version "21([."]|$)' >/dev/null
 test -x "$sdk/platform-tools/adb"
 test -x "$build_tools/aapt2"
 test -x "$build_tools/apksigner"

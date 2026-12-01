@@ -4,15 +4,57 @@
 from datetime import datetime, timezone
 from email.message import Message
 from io import BytesIO
+import os
 from pathlib import Path
 import signal
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, run
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import qualify
+
+
+class RunnerSourceTest(unittest.TestCase):
+    def test_exact_published_signed_runner_is_required_before_device_work(self):
+        source = Path(__file__).with_name("run.bash").read_bytes()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "trial"
+            repo.mkdir()
+            runner = repo / "scripts" / "work-qualification" / "run.bash"
+            runner.parent.mkdir(parents=True)
+            runner.write_bytes(source)
+            run(["git", "init", "-q", repo], check=True)
+            run(["git", "-C", repo, "add", "."], check=True)
+            run(["git", "-C", repo, "-c", "user.name=Fixture",
+                 "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false",
+                 "commit", "-qm", "Fixture"], check=True)
+            head = run(["git", "-C", repo, "rev-parse", "HEAD"], check=True,
+                       capture_output=True, text=True).stdout.strip()
+            gh = root / "gh"
+            gh.write_text("""#!/bin/sh
+case "$1:$2" in
+    api:repos/SecPal/android/commits/"$TRIAL_HEAD") printf '%s\\n' "$TRIAL_SIGNATURE" ;;
+    pr:view) printf '%s\\n' "$TRIAL_HEAD" ;;
+    *) exit 2 ;;
+esac
+""")
+            gh.chmod(0o700)
+            environment = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
+                               JAVA_HOME=str(root), ANDROID_SDK_ROOT=str(root), TRIAL_HEAD=head)
+            for expected, verified, stage in (
+                ("0" * 40, "true", "qualification_revision"),
+                (head, "false", "qualification_revision"),
+                (head, "true", "qualification_toolchain"),
+            ):
+                with self.subTest(stage=stage, signature=verified):
+                    trial = run(["bash", runner, root / "result.json", head, expected],
+                                env=dict(environment, TRIAL_SIGNATURE=verified),
+                                capture_output=True, text=True)
+                    self.assertNotEqual(trial.returncode, 0)
+                    self.assertIn(f"Work qualification stopped: {stage}\n", trial.stderr)
 
 
 class InstrumentationDexTest(unittest.TestCase):

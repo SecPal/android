@@ -80,8 +80,9 @@ evidence. The independent physical result gates the supported proof profile.
 
 Use the protected merge of [Android PR #718][work-app] and the signed
 qualification revision published by [Android #959][qualification]. Obtain both
-exact commits before running. The runner verifies
-the Work merge and GitHub signature and records both source revisions in
+exact commits before running. The runner matches its current checkout
+against the published SHA provided by the operator, verifies both GitHub
+signatures and the protected Work merge, and records both source revisions in
 the resulting evidence. It builds from fresh Git archives and overlays
 only the reviewed instrumentation, using Node 26, JDK 21, the Android
 SDK platform 36 with build tools 36.0.0, Platform Tools, Python 3.11 or
@@ -100,12 +101,14 @@ After checking out the exact signed qualification revision and fetching
 the protected Work source, run the following command on 840G11. Keep
 `JAVA_HOME` and `ANDROID_SDK_ROOT` set to the accepted local toolchain.
 Choose an evidence path inside a private directory on the workstation.
+Set `qualification_sha` to the exact approved runner SHA from the handoff.
 
 ```bash
 work_sha=$(gh pr view 718 -R SecPal/android --json state,mergeCommit \
   --jq 'select(.state == "MERGED") | .mergeCommit.oid')
 git fetch origin "$work_sha"
-bash scripts/work-qualification/run.bash /absolute/private/work-evidence.json "$work_sha"
+bash scripts/work-qualification/run.bash \
+  /absolute/private/work-evidence.json "$work_sha" "$qualification_sha"
 ```
 
 The two APKs are `work-debug.apk` and `work-debug-androidTest.apk`. Both
