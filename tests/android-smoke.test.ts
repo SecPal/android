@@ -35,6 +35,14 @@ async function loadSmokeModule(): Promise<{
   inspectTenantBrowserState: (globalLike: Record<string, unknown>) => Promise<{
     cleared: boolean;
   }>;
+  verifyMembershipScope: (
+    globalLike: Record<string, unknown>,
+    expected: {
+      membership: string;
+      customer: string;
+      deniedCustomers: string[];
+    }
+  ) => Promise<void>;
   probeRuntimeReadiness: (
     globalLike: Record<string, unknown>,
     runtimeUrl: string
@@ -82,6 +90,43 @@ function createFakeAndroidEnvironment(adbScript: string): {
 }
 
 describe("Android smoke helpers", () => {
+  it("fails the authenticated membership checkpoint when the broker returns data from the previous Tenant", async () => {
+    const { verifyMembershipScope } = await loadSmokeModule();
+    const globalLike = {
+      SecPalNativeAuthBridge: {
+        getMembershipContext: async () => ({
+          memberships: [
+            { membership_id: "new", status: "active", selected: true },
+            { membership_id: "old", status: "active", selected: false },
+          ],
+        }),
+        getMembershipUiAuthorization: async () => ({
+          authorization: {
+            context: { membership_id: "new" },
+            collections: { customers: "scoped" },
+          },
+        }),
+        request: async () => ({
+          status: 200,
+          bodyBase64: Buffer.from(
+            JSON.stringify({ data: [{ id: "previous-customer" }] })
+          ).toString("base64"),
+        }),
+      },
+      atob,
+    };
+
+    await expect(
+      verifyMembershipScope(globalLike, {
+        membership: "new",
+        customer: "current-customer",
+        deniedCustomers: ["previous-customer"],
+      })
+    ).rejects.toThrow(
+      "Customer collection exceeded the selected membership scope."
+    );
+  });
+
   it("targets only the positive action of the expected native runtime confirmation", async () => {
     const { findNativeRuntimeConfirmationButton } = await loadSmokeModule();
     const hierarchy = `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>

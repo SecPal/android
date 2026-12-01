@@ -345,6 +345,19 @@ jobs:
           reconnect_webview
           run_action lifecycle
 
+          bash ./scripts/android-smoke-fixture.bash assert-credential initial
+          run_action membership-first
+          bash ./scripts/android-smoke-fixture.bash assert-credential replaced
+          run_action membership-switch
+          bash ./scripts/android-smoke-fixture.bash assert-credential replaced
+          run_action membership-denied
+          bash ./scripts/android-smoke-fixture.bash assert-credential unchanged
+
+          mark_step membership-persistence-restart
+          restart_app
+          run_action membership-restart
+          bash ./scripts/android-smoke-fixture.bash assert-credential unchanged
+
           run_action logout
           bash ./scripts/android-smoke-fixture.bash assert-tokens 0
 

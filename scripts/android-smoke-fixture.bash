@@ -80,8 +80,8 @@ start() {
   run_api php artisan identity:bootstrap synthetic-test 1 --force
   mark fixture_account
   run_api php artisan identity:seed-preview < "$state/account-password"
-  mark fixture_minimal_authority
-  run_api php <<'PHP'
+  mark fixture_membership_authority
+  (cd "$api" && php) > "$state/memberships.json" 2>> "$state/initialization.log" <<'PHP'
 <?php
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
@@ -89,8 +89,50 @@ $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 $at = now()->toImmutable();
 $assignments = $app->make(App\Repositories\AccessAssignmentRepository::class);
 App\Models\AccessAssignment::all()->each(fn ($grant) => $assignments->revoke($grant, $at));
-exit(App\Models\AccessAssignment::whereNull('revoked_at')->exists() ? 1 : 0);
+if (App\Models\AccessAssignment::whereNull('revoked_at')->exists()) {
+    exit(1);
+}
+$account = $app->make(App\Services\GlobalIdentity\GlobalIdentityAccounts::class)->find('test@example.com');
+$tenants = $app->make(App\Services\TenantProvisioner::class);
+$memberships = $app->make(App\Services\TenantMembershipService::class);
+$existing = App\Models\Tenant::query()->sole();
+$second = $tenants->create('Android smoke second Tenant')->tenant_id;
+$future = $tenants->create('Android smoke planned Tenant')->tenant_id;
+$customer = static function (int $tenant, string $name): string {
+    return App\Models\Customer::query()->create([
+        'tenant_id' => $tenant,
+        'name' => $name,
+        'customer_number' => App\Models\Customer::generateCustomerNumber($tenant),
+        'billing_address' => ['street' => 'Fixture Street 1', 'city' => 'Berlin', 'postal_code' => '10115', 'country' => 'DE'],
+        'is_active' => true,
+    ])->id;
+};
+$firstCustomer = $customer($existing->id, 'Android smoke first Customer');
+$secondCustomer = $customer($second, 'Android smoke second Customer');
+$restrictedCustomer = $customer($second, 'Android smoke inaccessible Customer');
+$grant = static function (int $tenant, App\Services\Access\AccessScope $scope, $starts) use ($account, $memberships, $assignments): string {
+    $member = $memberships->link($tenant, $account->id, null);
+    return $memberships->change($tenant, $account->id, static function ($current) use ($assignments, $scope, $starts): void {
+        $assignments->issue($current, null, App\Services\Access\AccessAssignmentInput::permission(
+            'customers.read', [$scope], $starts, null
+        ), []);
+    })->id;
+};
+echo json_encode([
+    'first' => [
+        'membership' => $grant($existing->id, App\Services\Access\AccessScope::customer($firstCustomer), $at),
+        'customer' => $firstCustomer,
+        'deniedCustomers' => [$secondCustomer],
+    ],
+    'second' => [
+        'membership' => $grant($second, App\Services\Access\AccessScope::customer($secondCustomer), $at),
+        'customer' => $secondCustomer,
+        'deniedCustomers' => [$firstCustomer, $restrictedCustomer],
+    ],
+    'planned' => $grant($future, App\Services\Access\AccessScope::tenant(), $at->addDay()),
+], JSON_THROW_ON_ERROR);
 PHP
+  jq -e '(.first.membership != .second.membership) and (.planned | type == "string")' "$state/memberships.json" >/dev/null
   mark fixture_scheduler
   run_api php artisan schedule:run --no-interaction --whisper
   launch_api scheduler schedule:work --no-interaction --whisper
@@ -249,6 +291,24 @@ assert_tokens() {
   printf 'Synthetic API access tokens: %s\n' "$count"
 }
 
+assert_credential() {
+  mark "fixture_credential_$1"
+  local current previous
+  current="$(docker exec "$postgres" psql -X -At -v ON_ERROR_STOP=1 -U secpal_smoke -d secpal_android_smoke \
+    -c 'SELECT id FROM personal_access_tokens')"
+  [[ "$current" =~ ^[1-9][0-9]*$ ]]
+  case "$1" in
+    initial) ;;
+    replaced)
+      previous="$(<"$state/credential-id")"
+      [[ "$current" != "$previous" ]]
+      ;;
+    unchanged) [[ "$current" == "$(<"$state/credential-id")" ]] ;;
+    *) return 2 ;;
+  esac
+  printf '%s\n' "$current" > "$state/credential-id"
+}
+
 cleanup() {
   stage=fixture_cleanup
   if [[ ! -d "$state" ]]; then return; fi
@@ -294,6 +354,7 @@ if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   case "${1:-}" in
     start) start ;;
     assert-tokens) assert_tokens "${2:?}" ;;
+    assert-credential) assert_credential "${2:?}" ;;
     cleanup) cleanup ;;
     *) exit 2 ;;
   esac

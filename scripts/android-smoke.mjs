@@ -277,6 +277,85 @@ export async function probeRuntimeReadiness(globalLike, runtimeUrl) {
   }
 }
 
+export async function verifyMembershipScope(globalLike, expected) {
+  const bridge = globalLike.SecPalNativeAuthBridge;
+  const context = await bridge.getMembershipContext();
+  const selected = context.memberships.filter(({ selected }) => selected);
+  if (
+    selected.length !== 1 ||
+    selected[0].status !== "active" ||
+    selected[0].membership_id !== expected.membership ||
+    context.memberships.filter(({ status }) => status === "active").length !== 2
+  ) {
+    throw new Error("The native credential has the wrong active membership.");
+  }
+  const { authorization } = await bridge.getMembershipUiAuthorization();
+  if (
+    authorization?.context?.membership_id !== expected.membership ||
+    authorization.collections?.customers !== "scoped"
+  ) {
+    throw new Error(
+      "Customer coverage is not scoped to the current membership."
+    );
+  }
+  const list = await bridge.request({ method: "GET", path: "/v1/customers" });
+  const data =
+    list.status === 200
+      ? JSON.parse(globalLike.atob(list.bodyBase64)).data
+      : null;
+  if (
+    !Array.isArray(data) ||
+    data.length !== 1 ||
+    data[0].id !== expected.customer
+  ) {
+    throw new Error(
+      "Customer collection exceeded the selected membership scope."
+    );
+  }
+  for (const id of expected.deniedCustomers) {
+    const hidden = await bridge.request({
+      method: "GET",
+      path: `/v1/customers/${id}`,
+    });
+    const projection = await bridge.getMembershipResourceUiAuthorization(
+      "customer",
+      id
+    );
+    if (
+      ![403, 404].includes(hidden.status) ||
+      projection.authorization !== null
+    ) {
+      throw new Error(
+        "The selected membership disclosed an inaccessible Customer."
+      );
+    }
+  }
+}
+
+export async function verifyPlannedMembershipDenial(globalLike, membershipId) {
+  const bridge = globalLike.SecPalNativeAuthBridge;
+  const context = await bridge.getMembershipContext();
+  if (
+    !context.memberships.some(
+      ({ membership_id, status, selected }) =>
+        membership_id === membershipId && status === "planned" && !selected
+    )
+  ) {
+    throw new Error("The planned fixture membership is missing or selected.");
+  }
+  try {
+    await bridge.selectMembership(membershipId);
+  } catch (error) {
+    if (error?.code === "HTTP_409") {
+      return;
+    }
+    throw new Error("The planned membership was not denied by the API.", {
+      cause: error,
+    });
+  }
+  throw new Error("The native bridge accepted a planned membership.");
+}
+
 export async function readNativeUserEmail(globalLike) {
   const plugin = globalLike.Capacitor?.Plugins?.SecPalNativeAuth;
   if (typeof plugin?.getCurrentUser !== "function") {
@@ -683,6 +762,36 @@ async function runAction(action, options) {
   let state;
 
   switch (action) {
+    case "membership-first":
+    case "membership-switch":
+    case "membership-denied":
+    case "membership-restart": {
+      const fixture = JSON.parse(
+        readFileSync(
+          `${readRequiredEnv("SECPAL_SMOKE_STATE")}/memberships.json`,
+          "utf8"
+        )
+      );
+      const expected =
+        action === "membership-first" ? fixture.first : fixture.second;
+      if (action === "membership-denied") {
+        await evaluateInWebView(
+          `(${verifyPlannedMembershipDenial.toString()})(globalThis, ${JSON.stringify(fixture.planned)})`,
+          options
+        );
+      }
+      if (action === "membership-first" || action === "membership-switch") {
+        await evaluateInWebView(
+          `globalThis.SecPalNativeAuthBridge.selectMembership(${JSON.stringify(expected.membership)}).then(() => null)`,
+          options
+        );
+      }
+      await evaluateInWebView(
+        `(${verifyMembershipScope.toString()})(globalThis, ${JSON.stringify(expected)}).then(() => null)`,
+        options
+      );
+      return {};
+    }
     case "network-ready":
       return waitFor(
         "WebView runtime readiness",

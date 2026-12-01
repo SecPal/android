@@ -344,7 +344,7 @@ describe("Android smoke workflow", () => {
     expect(journey?.run).not.toContain("$GITHUB_ENV");
   });
 
-  it("executes the complete persistence, lifecycle, logout, and instance-switch journey", () => {
+  it("executes the complete membership, persistence, lifecycle, logout, and instance-switch journey", () => {
     const expectedActions = [
       "run_action network-ready",
       "run_action initial",
@@ -353,6 +353,10 @@ describe("Android smoke workflow", () => {
       "run_action login",
       "run_action protected-profile",
       "run_action lifecycle",
+      "run_action membership-first",
+      "run_action membership-switch",
+      "run_action membership-denied",
+      "run_action membership-restart",
       "run_action logout",
       "run_action logout-persisted",
       "run_action switch-instance",
@@ -369,6 +373,13 @@ describe("Android smoke workflow", () => {
       .filter((line) => line.startsWith("run_action "));
 
     expect(actualActions).toEqual(expectedActions);
+    expect(journey?.match(/assert-credential \w+/g)).toEqual([
+      "assert-credential initial",
+      "assert-credential replaced",
+      "assert-credential replaced",
+      "assert-credential unchanged",
+      "assert-credential unchanged",
+    ]);
     expect(
       workflowSource.match(/shell am force-stop app\.secpal/g)
     ).toHaveLength(1);
