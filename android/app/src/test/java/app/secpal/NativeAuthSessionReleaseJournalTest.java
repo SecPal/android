@@ -38,6 +38,66 @@ public class NativeAuthSessionReleaseJournalTest {
     private static final String ORIGIN = "https://tenant-a.secpal.dev";
 
     @Test
+    public void preFenceAuthenticationRejectionClearsTheExactCredentialAndNotifiesWebView()
+        throws Exception {
+        var storage = new KeystoreTokenStorage(preferences(), new MemoryCipher());
+        var push = new AndroidPushIdentityStorage(preferences(), new MemoryCipher(),
+            () -> UUID.randomUUID().toString(), System::currentTimeMillis);
+        var rebind = new AndroidPushRebindCoordinator(push,
+            new AndroidPushRevocationCoordinator(push, null, status -> {}), status -> {});
+        var journal = new NativeAuthSessionReleaseJournal(preferences(), new MemoryCipher());
+        var events = new ArrayList<String>();
+        var plugin = new SecPalNativeAuthPlugin() {
+            @Override
+            public Context getContext() { return RuntimeEnvironment.getApplication(); }
+
+            @Override
+            protected void notifyListeners(String event, JSObject payload, boolean retained) {
+                if (payload.optBoolean("sessionInvalidated")) {
+                    events.add("invalidated");
+                }
+            }
+        };
+        ReflectionHelpers.setField(plugin, "tokenStorage", storage);
+        ReflectionHelpers.setField(plugin, "apiBaseUrl", ORIGIN);
+        ReflectionHelpers.setField(plugin, "androidPushRebindCoordinator", rebind);
+        ReflectionHelpers.setField(plugin, "deferredSessionRelease", new NativeAuthDeferredSessionRelease(
+            journal, rebind::completeSessionRelease, (origin, token, signal) -> {},
+            (origin, candidate, revision, signal) -> fail("No adoption was prepared")
+        ));
+        ReflectionHelpers.setField(plugin, "invalidationCoordinator", new NativeAuthInvalidationCoordinator(
+            storage, (origin, token) -> { events.add("release:" + origin + "/" + token); return true; },
+            (origin, token, signal) -> events.add("retire-push"), () -> events.add("delete-token")
+        ));
+        ReflectionHelpers.setField(plugin, "networkState", new NetworkState() {
+            @Override boolean isNetworkAvailable(Context context) { return true; }
+        });
+        ReflectionHelpers.setField(plugin, "httpClient", new NativeAuthHttpClient() {
+            @Override
+            MembershipRead readMembershipContext(String origin, String token, CancellationSignal cancellation)
+                throws NativeAuthHttpException {
+                throw new NativeAuthHttpException("Rejected predecessor", 401);
+            }
+        });
+
+        NativeAuthTaskExecutor executor = ReflectionHelpers.getField(plugin, "taskExecutor");
+        try {
+            storage.saveToken("rejected-predecessor");
+            var args = new JSObject().put("membershipId", "0193c0c4-9c00-7000-8000-000000000001");
+            plugin.selectMembership(new PluginCall(null, "test", "selection", "selectMembership", args) {
+                @Override public void reject(String message, String code, Exception exception) { events.add(code); }
+            });
+            assertTrue(executor.awaitIdleForTest(5, TimeUnit.SECONDS));
+            assertNull(storage.getToken());
+            assertNull(storage.pendingMembershipRotation());
+            assertEquals(List.of("release:" + ORIGIN + "/rejected-predecessor",
+                "retire-push", "delete-token", "invalidated", "HTTP_401"), events);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     public void interruptedPreparationCancelsTheExactRevisionBeforeRestoringThePredecessor()
         throws Exception {
         var storage = new KeystoreTokenStorage(preferences(), new MemoryCipher());

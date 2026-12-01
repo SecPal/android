@@ -448,7 +448,15 @@ public class SecPalNativeAuthPlugin extends Plugin {
                         return;
                     }
                     requireNetworkConnection();
-                    var ready = httpClient.readMembershipContext(origin, token, cancellation);
+                    NativeAuthHttpClient.MembershipRead ready;
+                    try {
+                        ready = httpClient.readMembershipContext(origin, token, cancellation);
+                    } catch (NativeAuthHttpException exception) {
+                        if (isAuthenticationRejection(exception)) {
+                            invalidateAuthenticationRequest(requestId, cancellation, () -> {});
+                        }
+                        throw exception;
+                    }
                     if (ready.revision() == null) {
                         throw new NativeAuthHttpException("Android membership preparation is unavailable", 409);
                     }

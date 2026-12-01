@@ -439,22 +439,28 @@ class NativeAuthTaskExecutor {
     }
 
     void runRejectedSessionTransition(String initiatingRequestId, Runnable transition) {
+        boolean opensTransition;
         synchronized (generationLock) {
             ManagedTask initiating = authenticatedTasks.get(initiatingRequestId);
             if (initiating == null || initiating.isCancelled()
                 || initiating.runner != Thread.currentThread()
                 || initiating.submittedGeneration != generation.get()
-                || sessionTransitions.get() > 0) {
+                || (sessionTransitions.get() > 0 && !initiating.sessionTransition)) {
                 return;
             }
-            sessionTransitions.incrementAndGet();
-            evictQueuedOrdinaryTasksLocked("SESSION_INVALIDATED");
-            invalidateAuthenticatedLocked("SESSION_INVALIDATED", initiating);
+            opensTransition = !initiating.sessionTransition;
+            if (opensTransition) {
+                sessionTransitions.incrementAndGet();
+                evictQueuedOrdinaryTasksLocked("SESSION_INVALIDATED");
+                invalidateAuthenticatedLocked("SESSION_INVALIDATED", initiating);
+            }
         }
         try {
             transition.run();
         } finally {
-            endSessionTransition();
+            if (opensTransition) {
+                endSessionTransition();
+            }
         }
     }
 
