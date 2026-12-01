@@ -1098,13 +1098,22 @@ public class SecPalNativeAuthPluginTest {
     @Test
     public void messagingListenerNeverForwardsRawTokenToTheWebView() {
         final boolean[] notified = { false };
+        final boolean[] registered = { false };
         AndroidPushRuntimeManager.MessagingListener listener =
             SecPalNativeAuthPlugin.buildAndroidPushMessagingListener(
                 () -> false,
+                receipt -> registered[0] = true,
                 (event, payload) -> notified[0] = true
             );
 
-        listener.onTokenReceived("secpal-runtime-push", "fcm-token-demo");
+        listener.onTokenReceived("secpal-runtime-push", new AndroidPushRuntimeManager.TokenReceipt(
+            "fcm-token-demo", false, () -> false
+        ));
+        assertFalse(registered[0]);
+        listener.onTokenReceived("secpal-runtime-push", new AndroidPushRuntimeManager.TokenReceipt(
+            "fcm-token-demo", false, () -> true
+        ));
+        assertTrue(registered[0]);
 
         assertFalse("Raw push tokens must remain native-only", notified[0]);
     }
@@ -1115,10 +1124,13 @@ public class SecPalNativeAuthPluginTest {
         AndroidPushRuntimeManager.MessagingListener listener =
             SecPalNativeAuthPlugin.buildAndroidPushMessagingListener(
                 () -> true,
+                receipt -> { throw new AssertionError("Destroyed listener scheduled registration"); },
                 (event, payload) -> notified[0] = true
             );
 
-        listener.onTokenReceived("secpal-runtime-push", "fcm-token-demo");
+        listener.onTokenReceived("secpal-runtime-push", new AndroidPushRuntimeManager.TokenReceipt(
+            "fcm-token-demo", false, () -> true
+        ));
 
         assertFalse(
             "Token callback must be suppressed after plugin is destroyed",
@@ -1132,6 +1144,7 @@ public class SecPalNativeAuthPluginTest {
         AndroidPushRuntimeManager.MessagingListener listener =
             SecPalNativeAuthPlugin.buildAndroidPushMessagingListener(
                 () -> true,
+                receipt -> {},
                 (event, payload) -> notified[0] = true
             );
 

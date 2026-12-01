@@ -147,6 +147,15 @@ final class AndroidPushIdentityStorage {
             return pendingRevocationRequiresAuthenticationLogout;
         }
 
+        State requiringAuthenticationLogout() {
+            return new State(
+                apiOrigin, metadataRevision, installationId, token, tokenReceivedAt,
+                registeredFingerprint, registeredCredentialFingerprint, registeredAt,
+                pendingRevocationApiOrigin, pendingRevocationInstallationId, pendingRevocationAuthToken,
+                true, pendingRebindApiOrigin, pendingRebindAuthToken, reconfigurationRequired
+            );
+        }
+
         boolean hasPendingRebind() {
             return pendingRebindApiOrigin != null;
         }
@@ -368,6 +377,43 @@ final class AndroidPushIdentityStorage {
 
     boolean hasLocalRebind() {
         return localRebindOwner != null;
+    }
+
+    /**
+     * Preserves the registration's exact authority before the native session
+     * or runtime mutation replaces it. Network cleanup runs separately.
+     */
+    boolean retireRegistrationForSession(String origin, String authority, boolean logout)
+        throws TokenStorageException {
+        synchronized (registrationTransition) {
+            synchronized (STATE_TRANSITION) {
+                Snapshot observed = snapshot();
+                State state = observed.state();
+                if (state == null) {
+                    return false;
+                }
+                boolean retired = false;
+                if (state.hasServerRegistration()) {
+                    if (!state.apiOrigin().equals(origin) || state.hasPendingRebind() || hasLocalRebind()) {
+                        throw new TokenStorageException("Android push registration authority is unavailable", null);
+                    }
+                    retainCurrentRegistrationForRevocation(authority, logout, observed);
+                    retired = true;
+                } else if (logout && origin != null && authority != null && state.hasPendingRevocation()
+                    && origin.equals(state.pendingRevocationApiOrigin())
+                    && authority.equals(state.pendingRevocationAuthToken())) {
+                    if (!state.pendingRevocationRequiresAuthenticationLogout()) {
+                        save(state.requiringAuthenticationLogout());
+                    }
+                    retired = true;
+                }
+                if (state.token() != null && state.apiOrigin().equals(origin)) {
+                    // Even an unconfirmed PUT could have reached the server.
+                    invalidateCurrentIdentityForTokenRotation();
+                }
+                return retired;
+            }
+        }
     }
 
     NativeAuthSessionReleaseJournal sessionReleaseJournal() {

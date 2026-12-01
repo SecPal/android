@@ -9,6 +9,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
@@ -60,6 +61,65 @@ public class AndroidPushRegistrationCoordinatorTest {
         storage.recordToken(API_ORIGIN, 3, bound.installationId(), TOKEN);
         transport = new FakeTransport();
         publisher = new RecordingPublisher();
+    }
+
+    @Test
+    public void currentFirebaseReceiptBindsInstallationAndReportsServerRejection() throws Exception {
+        storage.clear();
+        transport.response = new AndroidPushRegistrationCoordinator.Transport.Response(401, null);
+        var client = coordinator(client("1.2.3", 7));
+        var cancellation = new NativeAuthHttpClient.CancellationSignal();
+        var stale = new AndroidPushRuntimeManager.TokenReceipt(TOKEN, false, () -> false);
+        assertEquals(AndroidPushRegistrationCoordinator.Outcome.Kind.CANCELLED,
+            client.receiveToken(API_ORIGIN, 3, AUTHORITY, stale, cancellation).kind());
+        assertEquals(0, transport.callCount);
+        var current = new AndroidPushRuntimeManager.TokenReceipt(TOKEN, false, () -> true);
+        assertEquals(AndroidPushRegistrationCoordinator.Outcome.Kind.AUTHENTICATION_REJECTED,
+            client.receiveToken(API_ORIGIN, 3, AUTHORITY, current, cancellation).kind());
+        assertEquals(1, transport.callCount);
+        assertEquals(TOKEN, storage.load().token());
+        assertFalse(storage.load().hasServerRegistration());
+    }
+
+    @Test
+    public void retirementPreservesOriginalAuthorityAndRequiresFreshFcmToken() throws Exception {
+        var client = coordinator(client("1.2.3", 7));
+        var cancellation = new NativeAuthHttpClient.CancellationSignal();
+        assertEquals(AndroidPushRegistrationCoordinator.Outcome.Kind.SUCCESS,
+            client.synchronize(API_ORIGIN, AUTHORITY, cancellation).kind());
+        String oldInstallation = storage.load().installationId();
+        assertThrows(TokenStorageException.class, () ->
+            storage.retireRegistrationForSession("https://tenant-b.secpal.dev", "different-token", true));
+        assertTrue(storage.retireRegistrationForSession(API_ORIGIN, AUTHORITY, false));
+        assertTrue(storage.retireRegistrationForSession(API_ORIGIN, AUTHORITY, true));
+
+        var retained = storage.load();
+        assertTrue(retained.hasPendingRevocation(API_ORIGIN, oldInstallation, AUTHORITY));
+        assertTrue(retained.pendingRevocationRequiresAuthenticationLogout());
+        var receipt = new AndroidPushRuntimeManager.TokenReceipt(TOKEN, false, () -> true);
+        assertEquals(AndroidPushRegistrationCoordinator.Outcome.Kind.RETRYABLE_FAILURE,
+            client.receiveToken(API_ORIGIN, 3, "new-native-authority", receipt, cancellation).kind());
+        assertEquals(1, transport.callCount);
+        storage.clearPendingRevocation(API_ORIGIN, oldInstallation, AUTHORITY);
+        assertEquals(AndroidPushRegistrationCoordinator.Outcome.Kind.TOKEN_ROTATION_REQUIRED,
+            client.receiveToken(API_ORIGIN, 3, "new-native-authority", receipt, cancellation).kind());
+        var rotated = new AndroidPushRuntimeManager.TokenReceipt(TOKEN + "-rotated", true, () -> true);
+        assertEquals(AndroidPushRegistrationCoordinator.Outcome.Kind.SUCCESS,
+            client.receiveToken(API_ORIGIN, 3, "new-native-authority", rotated, cancellation).kind());
+        assertEquals(2, transport.callCount);
+        assertNotEquals(oldInstallation, storage.load().installationId());
+    }
+
+    @Test
+    public void uncertainRegistrationCannotCarryItsFcmTokenIntoTheNextSession() throws Exception {
+        assertFalse(storage.load().hasServerRegistration());
+        assertFalse(storage.retireRegistrationForSession(API_ORIGIN, AUTHORITY, false));
+        var client = coordinator(client("1.2.3", 7));
+        var receipt = new AndroidPushRuntimeManager.TokenReceipt(TOKEN, false, () -> true);
+        assertEquals(AndroidPushRegistrationCoordinator.Outcome.Kind.TOKEN_ROTATION_REQUIRED,
+            client.receiveToken(API_ORIGIN, 3, "new-native-authority", receipt,
+                new NativeAuthHttpClient.CancellationSignal()).kind());
+        assertEquals(0, transport.callCount);
     }
 
     @Test
@@ -895,7 +955,8 @@ public class AndroidPushRegistrationCoordinatorTest {
             cancelled.kind()
         );
         assertEquals(AndroidPushRegistrationCoordinator.Status.CANCELLED, publisher.lastStatus);
-        assertFalse(storage.load().hasServerRegistration());
+        assertTrue(storage.load().hasServerRegistration());
+        assertTrue(storage.retireRegistrationForSession(API_ORIGIN, AUTHORITY, true));
     }
 
     @Test
