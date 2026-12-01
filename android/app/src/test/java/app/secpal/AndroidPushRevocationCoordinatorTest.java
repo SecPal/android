@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 @RunWith(RobolectricTestRunner.class)
 public class AndroidPushRevocationCoordinatorTest {
-    private static final String API_ORIGIN = "https://tenant-a.example";
+    private static final String API_ORIGIN = "https://tenant-a.secpal.dev";
     private static final String AUTHORITY = "durable-old-auth-token";
     private static final String TOKEN =
         "fcm-token-one-1234567890abcdefghijklmnopqrstuvwxyz";
@@ -43,6 +43,10 @@ public class AndroidPushRevocationCoordinatorTest {
 
     @Before
     public void setUp() throws Exception {
+        setUp(false);
+    }
+
+    private void setUp(boolean deferredSessionRelease) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         preferences = context.getSharedPreferences(
             "push-revocation-" + System.nanoTime(),
@@ -64,9 +68,33 @@ public class AndroidPushRevocationCoordinatorTest {
             "b".repeat(64)
         );
         revokedInstallationId = registered.installationId();
-        storage.retainCurrentRegistrationForRevocation(AUTHORITY, false);
+        storage.retainCurrentRegistrationForRevocation(AUTHORITY, deferredSessionRelease);
         transport = new FakeTransport();
         publisher = new RecordingPublisher();
+    }
+
+    @Test
+    public void definitiveCleanupPersistsDeferredReleaseEvenOnLateCancellation()
+        throws Exception {
+        for (int status : new int[] {204, 403}) {
+            setUp(true);
+            transport.statusCode = status;
+            NativeAuthHttpClient.CancellationSignal cancellation =
+                new NativeAuthHttpClient.CancellationSignal();
+            transport.beforeResponse = cancellation::cancel;
+            assertEquals(
+                AndroidPushRevocationCoordinator.Outcome.Kind.CANCELLED,
+                coordinator().retry(cancellation).kind()
+            );
+            assertFalse(createStorage().load().hasPendingRevocation());
+            var journal = new NativeAuthSessionReleaseJournal(preferences, cipher);
+            var releases = journal.pending();
+            assertEquals(1, releases.size());
+            assertEquals(API_ORIGIN, releases.get(0).origin);
+            assertEquals(AUTHORITY, releases.get(0).authority);
+            coordinator().retry(new NativeAuthHttpClient.CancellationSignal());
+            assertEquals(1, journal.pending().size());
+        }
     }
 
     @Test
