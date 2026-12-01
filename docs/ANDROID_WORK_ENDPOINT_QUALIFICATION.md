@@ -90,7 +90,9 @@ with Google-rooted hardware key attestation, supported model-property
 attestation and a locked bootloader running Verified Boot. Enable USB
 debugging, unlock the test device and accept the workstation's ADB prompt.
 Use a dedicated device on which neither Work APK is present in any Android
-user. The runner refuses to begin if either package already exists.
+user. The runner checks each user's package inventory, including retained
+uninstalled packages. Keep user and package configuration stable throughout
+the trial.
 
 After checking out the exact signed qualification revision and fetching
 the protected Work source, run the following command on 840G11. Keep
@@ -116,7 +118,20 @@ verifier without a device and produces preparation evidence only.
 The off-device verifier uses Google's Android Key Attestation library at
 `621149c4ebaeeea844d6f43098687c73c4d370a3` (v0.4) with its pinned Google
 trust anchors. The workstation obtains Google's current X.509 status list
-over HTTPS and rejects certificates listed as revoked or suspended.
+over HTTPS and rejects certificates listed as revoked or suspended. Google
+defines the update interval via HTTP `Cache-Control`. The runner checks the
+provider's explicit `max-age` against the response's corrected age from
+`Date`, `Age` and request timing, then accounts for elapsed time through
+verification. An expired or unverifiable response stops qualification.
+Retrieval time, response date, cache age and the response digest are recorded
+separately. The provider does not publish an authenticated per-response
+publication timestamp in the status JSON.
+
+To check the canonical response from the workstation before connecting the
+device, run `python3 scripts/work-qualification/qualify.py --check-status`.
+The physical runner retrieves and verifies the response again.
+[Android verification guidance][android] · [HTTP caching][http-caching]
+
 The verifier applies the exact app version and signer, generated P-256
 signing key, hardware security level, verified and locked boot, fresh
 enrollment challenge and hardware-attested device model. It rejects
@@ -124,7 +139,7 @@ missing and altered certificates, a denied certificate, a different
 signer and a different enrollment challenge. The subsequent proof uses
 an independent short-lived challenge, an exact verifier-held context and
 the attested key. Negative tests cover invalid context, altered signature,
-another key, expiry and replay. [Android verification guidance][android]
+another key, expiry and replay.
 
 The local run removes the lab key through the instrumentation `discard`
 action, uninstalls the two APKs and verifies their removal. If evidence
@@ -147,3 +162,4 @@ The isolated trial does not enroll or approve a production endpoint.
 [work-app]: https://github.com/SecPal/android/pull/718
 [qualification]: https://github.com/SecPal/android/issues/959
 [android]: https://developer.android.com/privacy-and-security/security-key-attestation
+[http-caching]: https://www.rfc-editor.org/rfc/rfc9111.html#section-4.2

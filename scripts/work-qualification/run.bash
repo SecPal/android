@@ -60,6 +60,7 @@ mkdir "$scratch/work" "$scratch/prepared"
 git -C "$repo" archive "$work_commit" | tar -xf - -C "$scratch/work"
 git -C "$repo" archive "$harness" -- android/work/src/androidTest | tar -xf - -C "$scratch/work"
 git -C "$repo" archive "$harness" -- scripts/work-qualification | tar -xf - -C "$scratch"
+python3 -m unittest discover -s "$scratch/scripts/work-qualification" -p 'test_*.py'
 cat >> "$scratch/work/android/work/build.gradle" <<'GRADLE'
 
 android.defaultConfig.testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'

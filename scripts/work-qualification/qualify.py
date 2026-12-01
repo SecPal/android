@@ -17,7 +17,7 @@ import secrets
 import subprocess
 import tempfile
 import time
-from urllib.request import Request, urlopen
+from urllib.request import Request, parse_http_list, urlopen
 
 
 STATUS_URL = "https://android.googleapis.com/attestation/status"
@@ -26,6 +26,12 @@ RUNNER = "io.secpal.test/androidx.test.runner.AndroidJUnitRunner"
 TEST = "app.secpal.WorkEndpointHardwareQualificationTest"
 PACKAGES = ("io.secpal", "io.secpal.test")
 MAX_INPUT = 4 * 1024 * 1024
+ANDROID_USER = r"(?:0|[1-9][0-9]*)"
+PACKAGE_LINE = re.compile(rb"package:([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)")
+USER_LINE = re.compile(r"[ \t]+UserInfo\{(" + ANDROID_USER + r"):[^\r\n]*:[0-9a-fA-F]+\}(?: running)?")
+PACKAGE_MANAGER_FAILURE = (
+    b"Error:", b"Failure [", b"Exception occurred while executing", b"java.lang.SecurityException:",
+)
 
 
 class QualificationError(Exception):
@@ -72,27 +78,63 @@ def document(payload):
     return json.loads(payload, object_pairs_hook=json_object)
 
 
+def status_freshness(headers, received, started, received_monotonic):
+    directives = []
+    for header in headers.get_all("Cache-Control", []):
+        for directive in parse_http_list(header):
+            name, _, value = directive.partition("=")
+            directives.append((name.strip().lower(), value.strip()))
+    max_ages = [value for name, value in directives if name == "max-age"]
+    dates = headers.get_all("Date", [])
+    ages = headers.get_all("Age", [])
+    require(len(max_ages) == 1 and len(dates) == 1 and len(ages) <= 1
+            and not any(name in {"no-cache", "no-store"} for name, _ in directives),
+            "status_freshness")
+    # Google specifies an explicit max-age for clients. Do not infer a
+    # publication time from HTTP Date, Age, Expires or Last-Modified.
+    max_age = re.fullmatch(r'([0-9]{1,10})|"([0-9]{1,10})"', max_ages[0])
+    age = ages[0].strip() if ages else "0"
+    require(max_age is not None and re.fullmatch(r"[0-9]{1,10}", age), "status_freshness")
+    try:
+        date = parsedate_to_datetime(dates[0])
+        require(date.utcoffset() is not None, "status_freshness")
+        apparent_age = (received - date).total_seconds()
+    except (ValueError, TypeError, OverflowError) as error:
+        raise QualificationError("status_freshness") from error
+    require(apparent_age >= -60, "status_freshness")
+    age_at_receipt = max(apparent_age, int(age) + (received_monotonic - started))
+    lifetime = int(max_age[1] or max_age[2])
+    require(0 <= age_at_receipt < lifetime, "status_freshness")
+    return {
+        "retrieved_utc": received.isoformat(),
+        "response_date_utc": date.astimezone(timezone.utc).isoformat(),
+        "age_header_seconds": int(age) if ages else None,
+        "age_at_receipt_seconds": age_at_receipt,
+        "max_age_seconds": lifetime,
+    }, received_monotonic + lifetime - age_at_receipt
+
+
 def revocations():
     request = Request(STATUS_URL, headers={
         "Accept": "application/json",
         "Cache-Control": "no-cache",
     })
+    started = time.monotonic()
     with urlopen(request, timeout=30) as response:
         require(response.geturl() == STATUS_URL and response.status == 200, "status_origin")
-        fetched = datetime.now(timezone.utc)
-        age = (fetched - parsedate_to_datetime(response.headers["Date"])).total_seconds()
-        require(-60 <= age < 3600 and 0 <= int(response.headers.get("Age", "0")) < 3600,
-                "status_freshness")
+        receipt, deadline = status_freshness(
+            response.headers, datetime.now(timezone.utc), started, time.monotonic(),
+        )
         body = response.read(MAX_INPUT + 1)
     data = document(body)
-    require(set(data) == {"entries"} and isinstance(data["entries"], dict), "status_schema")
+    require(isinstance(data, dict) and set(data) == {"entries"}
+            and isinstance(data["entries"], dict), "status_schema")
     for serial, item in data["entries"].items():
         require(re.fullmatch(r"[a-f1-9][a-f0-9]*", serial) and isinstance(item, dict)
                 and item.get("status") in {"REVOKED", "SUSPENDED"}, "status_entry")
-    return sorted(data["entries"]), body, {
-        "sha256": hashlib.sha256(body).hexdigest(),
-        "retrieved_utc": fetched.isoformat(),
-    }
+    require(time.monotonic() < deadline, "status_freshness")
+    receipt["sha256"] = hashlib.sha256(body).hexdigest()
+    return sorted(data["entries"]), body, receipt, deadline
 
 
 def digest(path):
@@ -125,13 +167,14 @@ class Device:
     def __init__(self, adb):
         self.adb = adb
         lines = run("adb_devices", adb, "devices", "-l").stdout.decode().splitlines()
+        require(lines and lines[0] == "List of devices attached", "adb_devices_output")
         connected = [line.split() for line in lines[1:] if line.strip()]
         require(len(connected) == 1 and len(connected[0]) >= 2
                 and connected[0][1] == "device", "one_authorized_device_required")
         self.serial = connected[0][0]
-        require(self.call("get-devpath").strip().startswith(b"usb:"), "physical_usb_required")
+        require(re.fullmatch(rb"usb:[^\s]+", self.call("get-devpath").strip()), "physical_usb_required")
         user = self.call("shell", "am", "get-current-user").strip().decode()
-        require(re.fullmatch(r"\d+", user), "android_user")
+        require(re.fullmatch(ANDROID_USER, user), "android_user")
         self.user = user
 
     def call(self, *args, timeout=60):
@@ -141,23 +184,44 @@ class Device:
     def property(self, name):
         return self.call("shell", "getprop", name).decode().strip()
 
-    def packages(self, user):
-        output = self.call("shell", "pm", "list", "packages", "--user", user)
-        require(not any(item in output.lower() for item in (b"error", b"exception")),
-                "android_packages")
-        return set(re.findall(r"^package:([^\r\n]+)", output.decode(), re.M))
+    def package_manager_list(self, inventory, *options):
+        label = "android_" + inventory + "_command"
+        result = run(label, self.adb, "-s", self.serial, "shell", "pm", "list",
+                     inventory, *options, expected=False)
+        lines = result.stdout.splitlines()
+        require(result.returncode == 0 and not result.stderr.strip()
+                and not any(line.lstrip().startswith(PACKAGE_MANAGER_FAILURE) for line in lines),
+                label)
+        return lines
+
+    def packages(self, user, *, include_uninstalled=False):
+        options = ("--user", user, "-u") if include_uninstalled else ("--user", user)
+        lines = self.package_manager_list("packages", *options)
+        entries = [PACKAGE_LINE.fullmatch(line) for line in lines]
+        require(entries and all(entries), "android_packages_output")
+        return {entry[1].decode("ascii") for entry in entries}
+
+    def users(self):
+        lines = self.package_manager_list("users")
+        require(lines and lines[0] == b"Users:", "android_users_output")
+        try:
+            entries = [USER_LINE.fullmatch(line.decode("utf-8")) for line in lines[1:]]
+        except UnicodeDecodeError as error:
+            raise QualificationError("android_users_output") from error
+        require(entries and all(entries), "android_users_output")
+        users = [entry[1] for entry in entries]
+        require(len(set(users)) == len(users) and self.user in users, "android_users_output")
+        return users
 
     def preflight(self):
-        raw = self.call("shell", "pm", "list", "users").decode()
-        users = re.findall(r"UserInfo\{(\d+):", raw)
-        require(self.user in users, "android_users")
-        require(all(not set(PACKAGES).intersection(self.packages(user)) for user in users),
+        require(all(not set(PACKAGES).intersection(self.packages(user, include_uninstalled=True))
+                    for user in self.users()),
                 "existing_work_package")
         sdk = self.property("ro.build.version.sdk")
         model = self.property("ro.product.model")
-        require(re.fullmatch(r"\d+", sdk) and int(sdk) >= 31, "android_12_or_later_required")
+        require(re.fullmatch(r"[0-9]{2,3}", sdk) and int(sdk) >= 31, "android_12_or_later_required")
         require(re.fullmatch(r"[A-Za-z0-9 .()+_-]{1,100}", model), "device_model")
-        require(self.property("ro.kernel.qemu") != "1", "emulator")
+        require(self.property("ro.kernel.qemu") in {"", "0"}, "emulator_or_invalid_property")
         return model, int(sdk)
 
     def instrument(self, action, enrollment, proof=None):
@@ -167,7 +231,7 @@ class Device:
         if proof is not None:
             args += ["-e", "secpalWorkProofNonce", proof]
         output = self.call(*args, RUNNER, timeout=90)
-        require(re.search(rb"^INSTRUMENTATION_CODE: -1\r?$", output, re.M)
+        require(re.findall(rb"^INSTRUMENTATION_CODE: ([^\r\n]+)", output, re.M) == [b"-1"]
                 and re.search(rb"^OK \(1 test\)\r?$", output, re.M), "instrumentation_" + action)
         if action == "discard":
             return None
@@ -271,7 +335,7 @@ def inspect_prepared(args):
 
 def qualify(args, directory):
     scope, work, test, version, signer = inspect_prepared(args)
-    denied, status_body, status = revocations()
+    denied, status_body, status, status_deadline = revocations()
     device = Device(args.adb)
     model, sdk = device.preflight()
     enrollment = encode(secrets.token_bytes(32))
@@ -280,13 +344,15 @@ def qualify(args, directory):
     try:
         for path, package in ((work, PACKAGES[0]), (test, PACKAGES[1])):
             attempted.append(package)
-            device.call("install", "-t", "--user", device.user, path, timeout=180)
+            installed = device.call("install", "-t", "--user", device.user, path, timeout=180)
+            require(installed.splitlines()[-1:] == [b"Success"], "install_output")
             require(package in device.packages(device.user), "installed_package")
         enrollment_expires = time.monotonic() + 120
         evidence = device.instrument("enroll", enrollment)
         require(set(evidence) == {"version", "attestation_chain"} and evidence["version"] == 1,
                 "attestation_schema")
         verifier = args.prepared / "verifier" / "bin" / "keyattestation"
+        require(time.monotonic() < status_deadline, "status_freshness")
         key, accepted = verify_attestation(directory, verifier, evidence["attestation_chain"],
                                            enrollment, signer, version, model, denied)
         require(time.monotonic() < enrollment_expires, "enrollment_expired")
@@ -307,12 +373,17 @@ def qualify(args, directory):
                 cleanup.append("discard")
         for package in reversed(attempted):
             try:
-                if package in device.packages(device.user):
-                    device.call("uninstall", package)
-                require(package not in device.packages(device.user), "package_cleanup")
+                users = device.users()
+                require(all(package not in device.packages(user) for user in users if user != device.user),
+                        "package_in_another_user")
+                if package in device.packages(device.user, include_uninstalled=True):
+                    require(device.call("uninstall", package).strip() == b"Success", "uninstall_output")
+                require(all(package not in device.packages(user, include_uninstalled=True)
+                            for user in device.users()), "package_cleanup")
             except QualificationError:
                 cleanup.append(package)
         require(not cleanup, "device_cleanup_required")
+    require(time.monotonic() < status_deadline, "status_freshness")
     summary = {
         "profile": "secpal-work-endpoint-qualification-v1",
         "scope": scope, "apk_signer_sha256": signer, "device_sdk_observed": sdk,
@@ -345,8 +416,10 @@ def main():
     parser.add_argument("--adb", type=Path)
     parser.add_argument("--build-tools", type=Path)
     parser.add_argument("--evidence", type=Path)
-    parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--inspect-apks", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--self-test", action="store_true")
+    mode.add_argument("--inspect-apks", action="store_true")
+    mode.add_argument("--check-status", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -359,6 +432,10 @@ def main():
             if args.inspect_apks:
                 scope, _, _, version, signer = inspect_prepared(args)
                 print(json.dumps({**scope, "work_version_code": version, "lab_signer_sha256": signer}))
+                return
+            if args.check_status:
+                _, _, receipt, _ = revocations()
+                print(json.dumps(receipt))
                 return
             require(all((args.prepared, args.adb, args.build_tools, args.evidence)), "arguments")
             private = args.evidence.with_name(args.evidence.name + ".private.json")
