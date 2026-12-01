@@ -319,12 +319,11 @@ final class AndroidPushRebindCoordinator {
                     )
                 );
             }
-            storage.prepareRuntimeRebind(
+            observed = storage.prepareRuntimeRebind(
                 normalizedOrigin,
                 previous == null ? null : previous.authority,
                 observed
             );
-            observed = storage.snapshot();
         } catch (TokenStorageException | RuntimeException exception) {
             return publish(Outcome.of(Outcome.Kind.FAILED));
         }
@@ -374,8 +373,11 @@ final class AndroidPushRebindCoordinator {
                 null,
                 validated
             );
-            if (bound.hasPendingRebind()) {
-                storage.cancelPreparedRuntimeRebind(handle.nextApiOrigin());
+            if (bound.hasPendingRebind()
+                && !storage.cancelPreparedRuntimeRebind(handle.nextApiOrigin(), validated)) {
+                return publish(
+                    terminate(handle, Outcome.of(Outcome.Kind.STALE))
+                );
             }
         } catch (TokenStorageException | RuntimeException exception) {
             return publish(Outcome.of(Outcome.Kind.FAILED));
@@ -407,12 +409,13 @@ final class AndroidPushRebindCoordinator {
             return publish(replayed);
         }
         try {
-            if (!handle.describes(storage.snapshot())) {
+            AndroidPushIdentityStorage.Snapshot validated = storage.snapshot();
+            if (!handle.describes(validated)
+                || !storage.cancelPreparedRuntimeRebind(handle.nextApiOrigin(), validated)) {
                 return publish(
                     terminate(handle, Outcome.of(Outcome.Kind.STALE))
                 );
             }
-            storage.cancelPreparedRuntimeRebind(handle.nextApiOrigin());
         } catch (TokenStorageException | RuntimeException exception) {
             return publish(Outcome.of(Outcome.Kind.FAILED));
         }
@@ -503,8 +506,11 @@ final class AndroidPushRebindCoordinator {
             );
             return Outcome.of(Outcome.Kind.RESUMED, activeTransaction);
         }
-        storage.cancelPreparedRuntimeRebind(current.pendingRebindApiOrigin());
-        return Outcome.of(Outcome.Kind.INVALIDATED);
+        return Outcome.of(
+            storage.cancelPreparedRuntimeRebind(current.pendingRebindApiOrigin(), observed)
+                ? Outcome.Kind.INVALIDATED
+                : Outcome.Kind.STALE
+        );
     }
 
     /**

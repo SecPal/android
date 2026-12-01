@@ -31,8 +31,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 @RunWith(RobolectricTestRunner.class)
 public class AndroidPushRebindCoordinatorTest {
-    private static final String TENANT_A = "https://tenant-a.example";
-    private static final String TENANT_B = "https://tenant-b.example";
+    private static final String TENANT_A = "https://tenant-a.secpal.dev";
+    private static final String TENANT_B = "https://tenant-b.secpal.dev";
     private static final String AUTHORITY_A = "tenant-a-auth-token";
     private static final String AUTHORITY_B = "tenant-b-auth-token";
     private static final String TOKEN =
@@ -333,7 +333,7 @@ public class AndroidPushRebindCoordinatorTest {
             4,
             credential(TENANT_A, AUTHORITY_A)
         ).transaction();
-        storage.cancelPreparedRuntimeRebind(TENANT_B);
+        storage.cancelPreparedRuntimeRebind(TENANT_B, storage.snapshot());
 
         AndroidPushRebindCoordinator.Outcome stale = coordinator.commit(
             transaction,
@@ -987,7 +987,7 @@ public class AndroidPushRebindCoordinatorTest {
         AndroidPushRebindCoordinator.Outcome unusableOrigin =
             coordinator().replaceCredential(
                 credential(TENANT_A, AUTHORITY_A),
-                credential("http://tenant-a.example", "tenant-a-replacement"),
+                credential("http://tenant-a.secpal.dev", "tenant-a-replacement"),
                 new NativeAuthHttpClient.CancellationSignal()
             );
 
@@ -1068,7 +1068,7 @@ public class AndroidPushRebindCoordinatorTest {
 
         AndroidPushRebindCoordinator restarted = coordinator();
         AndroidPushRebindCoordinator.Outcome overwritten = restarted.begin(
-            "https://tenant-c.example",
+            "https://tenant-c.secpal.dev",
             5,
             credential(TENANT_A, AUTHORITY_A)
         );
@@ -1225,7 +1225,7 @@ public class AndroidPushRebindCoordinatorTest {
             switch (transition) {
                 case "begin":
                     outcome = coordinator().begin(
-                        "https://tenant-c.example",
+                        "https://tenant-c.secpal.dev",
                         5,
                         credential(TENANT_A, AUTHORITY_A)
                     );
@@ -1342,7 +1342,7 @@ public class AndroidPushRebindCoordinatorTest {
 
         AndroidPushRebindCoordinator restarted = coordinator();
         AndroidPushRebindCoordinator.Outcome malformed = restarted.recover(
-            "http://tenant-b.example",
+            "http://tenant-b.secpal.dev",
             4,
             new NativeAuthHttpClient.CancellationSignal()
         );
@@ -1396,7 +1396,7 @@ public class AndroidPushRebindCoordinatorTest {
         };
 
         AndroidPushRebindCoordinator.Outcome outcome = coordinator().begin(
-            "https://tenant-c.example",
+            "https://tenant-c.secpal.dev",
             5,
             credential(TENANT_B, AUTHORITY_B)
         );
@@ -1546,6 +1546,77 @@ public class AndroidPushRebindCoordinatorTest {
     }
 
     @Test
+    public void beginKeepsTheGenerationItStaged() throws Exception {
+        AndroidPushRebindCoordinator first = coordinator();
+        AndroidPushRebindCoordinator second = coordinator();
+        SharedPreferences.OnSharedPreferenceChangeListener listener =
+            new SharedPreferences.OnSharedPreferenceChangeListener() {
+                private boolean handled;
+
+                @Override
+                public void onSharedPreferenceChanged(SharedPreferences prefs, String key) {
+                    try {
+                        if (handled || !storage.load().hasPendingRebind()) {
+                            return;
+                        }
+                        handled = true;
+                        prefs.unregisterOnSharedPreferenceChangeListener(this);
+                        restageOnSecondCoordinator(second);
+                    } catch (TokenStorageException failure) {
+                        throw new AssertionError(failure);
+                    }
+                }
+            };
+        preferences.registerOnSharedPreferenceChangeListener(listener);
+        AndroidPushRebindCoordinator.Transaction earlier;
+        try {
+            earlier = first.begin(TENANT_B, 4, credential(TENANT_A, AUTHORITY_A)).transaction();
+        } finally {
+            preferences.unregisterOnSharedPreferenceChangeListener(listener);
+        }
+
+        assertEquals(
+            AndroidPushRebindCoordinator.Outcome.Kind.STALE,
+            first.commit(earlier, new NativeAuthHttpClient.CancellationSignal()).kind()
+        );
+        assertEquals("restaged-authority", storage.load().pendingRebindAuthToken());
+        assertTrue(revocationTransport.calls.isEmpty());
+    }
+
+    @Test
+    public void rollbackCannotEraseStagingReplacedDuringCancellation() throws Exception {
+        AndroidPushRebindCoordinator first = coordinator();
+        AndroidPushRebindCoordinator second = coordinator();
+        AndroidPushRebindCoordinator.Transaction earlier = first.begin(
+            TENANT_B, 4, credential(TENANT_A, AUTHORITY_A)
+        ).transaction();
+        cipher.rebindAfterNextRead = () -> {
+            cipher.rebindAfterNextRead = () -> restageOnSecondCoordinator(second);
+        };
+
+        assertEquals(
+            AndroidPushRebindCoordinator.Outcome.Kind.STALE,
+            first.rollback(earlier).kind()
+        );
+        assertEquals("restaged-authority", storage.load().pendingRebindAuthToken());
+        assertTrue(revocationTransport.calls.isEmpty());
+    }
+
+    private void restageOnSecondCoordinator(AndroidPushRebindCoordinator second) {
+        AndroidPushRebindCoordinator.Transaction recovered = second.recover(
+            TENANT_B, 6, new NativeAuthHttpClient.CancellationSignal()
+        ).transaction();
+        assertNotNull(recovered);
+        assertEquals(
+            AndroidPushRebindCoordinator.Outcome.Kind.ROLLED_BACK,
+            second.rollback(recovered).kind()
+        );
+        assertNotNull(second.begin(
+            TENANT_B, 6, credential(TENANT_A, "restaged-authority")
+        ).transaction());
+    }
+
+    @Test
     public void aHandleWhoseStagingWasErasedCannotCommitTheTransition()
         throws Exception {
         AndroidPushRebindCoordinator coordinator = coordinator();
@@ -1600,7 +1671,7 @@ public class AndroidPushRebindCoordinatorTest {
     public void anUnusableRuntimeOriginFailsInsteadOfStagingATransition()
         throws Exception {
         AndroidPushRebindCoordinator.Outcome outcome = coordinator().begin(
-            "http://tenant-b.example",
+            "http://tenant-b.secpal.dev",
             4,
             credential(TENANT_A, AUTHORITY_A)
         );

@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 @RunWith(RobolectricTestRunner.class)
 public class AndroidPushRegistrationCoordinatorTest {
-    private static final String API_ORIGIN = "https://tenant-a.example";
+    private static final String API_ORIGIN = "https://tenant-a.secpal.dev";
     private static final String AUTHORITY = "native-auth-token";
     private static final String PREDECESSOR_ROTATION_INITIALIZED_KEY =
         "android_push_token_rotation_state_initialized";
@@ -332,13 +332,13 @@ public class AndroidPushRegistrationCoordinatorTest {
 
         AndroidPushRegistrationCoordinator.Outcome foreignOrigin =
             coordinator.synchronize(
-                "https://tenant-b.example",
+                "https://tenant-b.secpal.dev",
                 AUTHORITY,
                 new NativeAuthHttpClient.CancellationSignal()
             );
         AndroidPushRegistrationCoordinator.Outcome unusableOrigin =
             coordinator.synchronize(
-                "http://tenant-a.example",
+                "http://tenant-a.secpal.dev",
                 AUTHORITY,
                 new NativeAuthHttpClient.CancellationSignal()
             );
@@ -375,7 +375,7 @@ public class AndroidPushRegistrationCoordinatorTest {
             storage.load().installationId(),
             TOKEN + "-rotated"
         );
-        storage.prepareRuntimeRebind("https://tenant-b.example", AUTHORITY);
+        storage.prepareRuntimeRebind("https://tenant-b.secpal.dev", AUTHORITY);
 
         AndroidPushRegistrationCoordinator.Outcome suspended =
             coordinator.synchronize(
@@ -390,7 +390,7 @@ public class AndroidPushRegistrationCoordinatorTest {
         );
         assertEquals(1, transport.callCount);
 
-        storage.cancelPreparedRuntimeRebind("https://tenant-b.example");
+        storage.cancelPreparedRuntimeRebind("https://tenant-b.secpal.dev", storage.snapshot());
         AndroidPushRegistrationCoordinator.Outcome resumed =
             coordinator.synchronize(
                 API_ORIGIN,
@@ -437,7 +437,7 @@ public class AndroidPushRegistrationCoordinatorTest {
         );
         assertEquals(1, transport.callCount);
 
-        storage.cancelPreparedRuntimeRebind(API_ORIGIN);
+        storage.cancelPreparedRuntimeRebind(API_ORIGIN, storage.snapshot());
         AndroidPushRegistrationCoordinator.Outcome resumed =
             coordinator.synchronize(
                 API_ORIGIN,
@@ -530,7 +530,7 @@ public class AndroidPushRegistrationCoordinatorTest {
         );
         transport.beforeResponse = () -> {
             try {
-                storage.bindRuntime("https://tenant-b.example", 4);
+                storage.bindRuntime("https://tenant-b.secpal.dev", 4);
             } catch (TokenStorageException exception) {
                 throw new AssertionError(exception);
             }
@@ -568,7 +568,7 @@ public class AndroidPushRegistrationCoordinatorTest {
         );
         transport.beforeResponse = () -> {
             try {
-                storage.bindRuntime("https://tenant-b.example", 4);
+                storage.bindRuntime("https://tenant-b.secpal.dev", 4);
             } catch (TokenStorageException exception) {
                 throw new AssertionError(exception);
             }
@@ -763,7 +763,7 @@ public class AndroidPushRegistrationCoordinatorTest {
         String originalInstallationId = storage.load().installationId();
         transport.beforeResponse = () -> {
             try {
-                storage.bindRuntime("https://tenant-b.example", 4);
+                storage.bindRuntime("https://tenant-b.secpal.dev", 4);
             } catch (TokenStorageException exception) {
                 throw new AssertionError(exception);
             }

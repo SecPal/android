@@ -26,8 +26,8 @@ import org.robolectric.RobolectricTestRunner;
 
 @RunWith(RobolectricTestRunner.class)
 public class AndroidPushIdentityStorageTest {
-    private static final String API_ORIGIN = "https://tenant-a.example";
-    private static final String NEXT_API_ORIGIN = "https://tenant-b.example";
+    private static final String API_ORIGIN = "https://tenant-a.secpal.dev";
+    private static final String NEXT_API_ORIGIN = "https://tenant-b.secpal.dev";
     private static final String AUTH_TOKEN = "native-auth-token";
     private static final String TOKEN =
         "fcm-token-one-1234567890abcdefghijklmnopqrstuvwxyz";
@@ -39,27 +39,27 @@ public class AndroidPushIdentityStorageTest {
         );
 
         AndroidPushIdentityStorage.State bound = storage.bindRuntime(
-            " HTTPS://Tenant-A.Example:443 ",
+            " HTTPS://Tenant-A.SecPal.Dev:443 ",
             3
         );
 
         assertEquals(API_ORIGIN, bound.apiOrigin());
         assertEquals(
-            "https://tenant-a.example:8443",
+            "https://tenant-a.secpal.dev:8443",
             createStorage(new InMemorySharedPreferences())
-                .bindRuntime("https://Tenant-A.Example:8443", 3)
+                .bindRuntime("https://Tenant-A.SecPal.Dev:8443", 3)
                 .apiOrigin()
         );
 
         String[] invalidOrigins = {
             null,
-            "http://tenant-a.example",
-            "https://tenant-a.example/",
-            "https://tenant-a.example/v1",
-            "https://tenant-a.example?tenant=a",
-            "https://tenant-a.example#tenant-a",
-            "https://user@tenant-a.example",
-            "tenant-a.example"
+            "http://tenant-a.secpal.dev",
+            "https://tenant-a.secpal.dev/",
+            "https://tenant-a.secpal.dev/v1",
+            "https://tenant-a.secpal.dev?tenant=a",
+            "https://tenant-a.secpal.dev#tenant-a",
+            "https://user@tenant-a.secpal.dev",
+            "tenant-a.secpal.dev"
         };
         for (String invalidOrigin : invalidOrigins) {
             try {
@@ -76,7 +76,7 @@ public class AndroidPushIdentityStorageTest {
         assertEquals(
             API_ORIGIN,
             AndroidPushIdentityStorage.normalizeApiOrigin(
-                " HTTPS://Tenant-A.Example:443 "
+                " HTTPS://Tenant-A.SecPal.Dev:443 "
             )
         );
     }
@@ -337,7 +337,7 @@ public class AndroidPushIdentityStorageTest {
 
         try {
             storage.prepareRuntimeRebind(
-                "https://tenant-c.example",
+                "https://tenant-c.secpal.dev",
                 AUTH_TOKEN,
                 stale
             );
@@ -356,7 +356,7 @@ public class AndroidPushIdentityStorageTest {
             assertTrue(expected.getCause() instanceof IllegalStateException);
         }
         try {
-            storage.bindRuntime("https://tenant-c.example", 5, AUTH_TOKEN, stale);
+            storage.bindRuntime("https://tenant-c.secpal.dev", 5, AUTH_TOKEN, stale);
             fail("Expected changed runtime binding failure");
         } catch (TokenStorageException expected) {
             assertTrue(expected.getCause() instanceof IllegalStateException);
@@ -396,10 +396,10 @@ public class AndroidPushIdentityStorageTest {
         registerCurrentIdentity(storage);
         storage.prepareRuntimeRebind(NEXT_API_ORIGIN, AUTH_TOKEN);
 
-        storage.cancelPreparedRuntimeRebind("https://tenant-c.example");
+        storage.cancelPreparedRuntimeRebind("https://tenant-c.secpal.dev", storage.snapshot());
         assertTrue(storage.load().hasPendingRebind());
 
-        storage.cancelPreparedRuntimeRebind(NEXT_API_ORIGIN);
+        storage.cancelPreparedRuntimeRebind(NEXT_API_ORIGIN, storage.snapshot());
         assertFalse(storage.load().hasPendingRebind());
     }
 

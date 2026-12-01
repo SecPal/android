@@ -439,7 +439,7 @@ final class AndroidPushIdentityStorage {
      * Stages a runtime rebind, applying only while the binding still matches
      * {@code expected}. See {@link #requireUnchangedBinding}.
      */
-    synchronized void prepareRuntimeRebind(
+    synchronized Snapshot prepareRuntimeRebind(
         String nextApiOrigin,
         String previousAuthToken,
         Snapshot expected
@@ -450,7 +450,7 @@ final class AndroidPushIdentityStorage {
         requireUnchangedBinding(expected, currentSnapshot);
         if (current == null
             || !current.hasServerRegistration()) {
-            return;
+            return currentSnapshot;
         }
         if (current.hasPendingRevocation()) {
             throw new TokenStorageException(
@@ -482,8 +482,13 @@ final class AndroidPushIdentityStorage {
             normalizedAuthToken,
             current.isReconfigurationRequired()
         );
-        advanceRebindGeneration();
-        save(prepared);
+        long stagedGeneration = currentSnapshot.rebindGeneration() + 1L;
+        save(prepared, false, false, stagedGeneration);
+        return new Snapshot(
+            prepared,
+            currentSnapshot.tokenRotationRequired(),
+            stagedGeneration
+        );
     }
 
     synchronized void prepareRuntimeReset(String authToken)
@@ -720,17 +725,27 @@ final class AndroidPushIdentityStorage {
         return retained;
     }
 
-    synchronized void cancelPreparedRuntimeRebind(String expectedApiOrigin)
-        throws TokenStorageException {
-        State current = load();
-        if (current == null
-            || !current.hasPendingRebind()
-            || !current.pendingRebindApiOrigin().equals(
-                requireApiOrigin(expectedApiOrigin)
-            )) {
-            return;
+    /** Cancels only the staging still owned by the validated snapshot. */
+    synchronized boolean cancelPreparedRuntimeRebind(
+        String expectedApiOrigin,
+        Snapshot expected
+    ) throws TokenStorageException {
+        Snapshot observed = snapshot();
+        State current = observed.state();
+        State previous = expected.state();
+        boolean wasPending = previous != null && previous.hasPendingRebind();
+        boolean isPending = current != null && current.hasPendingRebind();
+        if (!sameSnapshotBinding(expected, observed) || wasPending != isPending) {
+            return false;
+        }
+        if (!isPending) {
+            return true;
+        }
+        if (!current.pendingRebindApiOrigin().equals(requireApiOrigin(expectedApiOrigin))) {
+            return false;
         }
         save(withoutPendingRebind(current));
+        return true;
     }
 
     synchronized State recordToken(
@@ -1126,21 +1141,6 @@ final class AndroidPushIdentityStorage {
         return new Snapshot(load(), requiresTokenRotation(), rebindGeneration());
     }
 
-    /**
-     * Advances the staging counter so an earlier snapshot can never be mistaken
-     * for the transition staged now.
-     */
-    private void advanceRebindGeneration() throws TokenStorageException {
-        if (!preferences.edit()
-            .putLong(REBIND_GENERATION_KEY, rebindGeneration() + 1L)
-            .commit()) {
-            throw new TokenStorageException(
-                "Failed to advance the Android push rebind generation",
-                new IllegalStateException("SharedPreferences commit failed")
-            );
-        }
-    }
-
     private long rebindGeneration() {
         try {
             return preferences.getLong(REBIND_GENERATION_KEY, 0L);
@@ -1216,11 +1216,23 @@ final class AndroidPushIdentityStorage {
         boolean completeTokenRotation,
         boolean requireTokenRotation
     ) throws TokenStorageException {
+        save(state, completeTokenRotation, requireTokenRotation, null);
+    }
+
+    private void save(
+        State state,
+        boolean completeTokenRotation,
+        boolean requireTokenRotation,
+        Long stagedGeneration
+    ) throws TokenStorageException {
         try {
             EncryptedTokenPayload encrypted = cipher.encrypt(state.toJson().toString());
             SharedPreferences.Editor editor = preferences.edit()
                 .putString(STATE_CIPHERTEXT_KEY, encrypted.getCiphertext())
                 .putString(STATE_IV_KEY, encrypted.getInitializationVector());
+            if (stagedGeneration != null) {
+                editor.putLong(REBIND_GENERATION_KEY, stagedGeneration);
+            }
             if (completeTokenRotation) {
                 editor.remove(TOKEN_ROTATION_REQUIRED_KEY);
             } else if (requireTokenRotation) {
@@ -1273,13 +1285,17 @@ final class AndroidPushIdentityStorage {
         if (expected == null) {
             return;
         }
-        if (expected.rebindGeneration() != current.rebindGeneration()
-            || !sameBinding(expected.state(), current.state())) {
+        if (!sameSnapshotBinding(expected, current)) {
             throw new TokenStorageException(
                 "Android push runtime binding changed before the transition applied",
                 new IllegalStateException("runtimeBinding")
             );
         }
+    }
+
+    private static boolean sameSnapshotBinding(Snapshot expected, Snapshot current) {
+        return expected.rebindGeneration() == current.rebindGeneration()
+            && sameBinding(expected.state(), current.state());
     }
 
     /** An absent binding matches an absent binding; see {@link #requireUnchangedBinding}. */
