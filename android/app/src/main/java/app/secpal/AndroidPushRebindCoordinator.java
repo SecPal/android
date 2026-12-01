@@ -278,12 +278,23 @@ final class AndroidPushRebindCoordinator {
      * protected. Without one there is nothing to clean up, so the transaction
      * lives in this process only and a restart simply starts over.</p>
      */
-    synchronized Outcome begin(
+    Outcome begin(
         String nextApiOrigin,
         int nextMetadataRevision,
         Credential previous
     ) {
-        if (activeTransaction != null && !activeTransaction.isTerminal()) {
+        // Staging must see the registration that an earlier PUT already created.
+        return storage.withRegistrationTransition(
+            () -> stage(nextApiOrigin, nextMetadataRevision, previous)
+        );
+    }
+
+    private Outcome stage(
+        String nextApiOrigin,
+        int nextMetadataRevision,
+        Credential previous
+    ) {
+        if (hasOpenTransition()) {
             return publish(Outcome.of(Outcome.Kind.CONFLICT));
         }
         if (nextMetadataRevision <= 0) {
@@ -334,6 +345,9 @@ final class AndroidPushRebindCoordinator {
             observed.rebindGeneration(),
             observed.state() != null && observed.state().hasPendingRebind()
         );
+        if (!activeTransaction.durablyStaged) {
+            storage.holdLocalRebind(activeTransaction);
+        }
         return publish(Outcome.of(Outcome.Kind.STAGED, activeTransaction));
     }
 
@@ -349,7 +363,16 @@ final class AndroidPushRebindCoordinator {
      * unfinished cleanup is retried through {@link #cleanup} rather than by
      * committing again.</p>
      */
-    synchronized Outcome commit(
+    Outcome commit(
+        Transaction handle,
+        NativeAuthHttpClient.CancellationSignal cancellation
+    ) {
+        return storage.withRegistrationTransition(
+            () -> commitTransition(handle, cancellation)
+        );
+    }
+
+    private Outcome commitTransition(
         Transaction handle,
         NativeAuthHttpClient.CancellationSignal cancellation
     ) {
@@ -403,7 +426,13 @@ final class AndroidPushRebindCoordinator {
      * the same reason it is stale on commit: it must not discard a staging that
      * belongs to a newer binding.</p>
      */
-    synchronized Outcome rollback(Transaction handle) {
+    Outcome rollback(Transaction handle) {
+        return storage.withRegistrationTransition(
+            () -> rollbackTransition(handle)
+        );
+    }
+
+    private Outcome rollbackTransition(Transaction handle) {
         Outcome replayed = replayTerminalOutcome(handle);
         if (replayed != null) {
             return publish(replayed);
@@ -437,12 +466,22 @@ final class AndroidPushRebindCoordinator {
      * is resolved. A transaction that is still open in this process owns the
      * transition and is never replaced.</p>
      */
-    synchronized Outcome recover(
+    Outcome recover(
         String apiOrigin,
         int metadataRevision,
         NativeAuthHttpClient.CancellationSignal cancellation
     ) {
-        if (activeTransaction != null && !activeTransaction.isTerminal()) {
+        return storage.withRegistrationTransition(
+            () -> recoverTransition(apiOrigin, metadataRevision, cancellation)
+        );
+    }
+
+    private Outcome recoverTransition(
+        String apiOrigin,
+        int metadataRevision,
+        NativeAuthHttpClient.CancellationSignal cancellation
+    ) {
+        if (hasOpenTransition()) {
             return publish(Outcome.of(Outcome.Kind.CONFLICT));
         }
         activeTransaction = null;
@@ -522,11 +561,13 @@ final class AndroidPushRebindCoordinator {
      * {@link Cleanup#PENDING} or {@link Cleanup#CANCELLED}, the authority must
      * remain usable so the retry can finish.</p>
      */
-    synchronized Outcome logout(
+    Outcome logout(
         Credential credential,
         NativeAuthHttpClient.CancellationSignal cancellation
     ) {
-        return retainAndClean(credential, true, cancellation);
+        return storage.withRegistrationTransition(
+            () -> retainAndClean(credential, true, cancellation)
+        );
     }
 
     /**
@@ -542,7 +583,17 @@ final class AndroidPushRebindCoordinator {
      * no credential takes the place of the current one, and {@link #begin} when
      * the replacement belongs to another origin.</p>
      */
-    synchronized Outcome replaceCredential(
+    Outcome replaceCredential(
+        Credential previous,
+        Credential next,
+        NativeAuthHttpClient.CancellationSignal cancellation
+    ) {
+        return storage.withRegistrationTransition(
+            () -> replaceRegistrationCredential(previous, next, cancellation)
+        );
+    }
+
+    private Outcome replaceRegistrationCredential(
         Credential previous,
         Credential next,
         NativeAuthHttpClient.CancellationSignal cancellation
@@ -593,7 +644,15 @@ final class AndroidPushRebindCoordinator {
     }
 
     /** Retries durable cleanup without starting a new transition. */
-    synchronized Outcome cleanup(
+    Outcome cleanup(
+        NativeAuthHttpClient.CancellationSignal cancellation
+    ) {
+        return storage.withRegistrationTransition(
+            () -> retryCleanup(cancellation)
+        );
+    }
+
+    private Outcome retryCleanup(
         NativeAuthHttpClient.CancellationSignal cancellation
     ) {
         AndroidPushIdentityStorage.State current;
@@ -630,7 +689,7 @@ final class AndroidPushRebindCoordinator {
         boolean requiresAuthenticationLogout,
         NativeAuthHttpClient.CancellationSignal cancellation
     ) {
-        if (activeTransaction != null && !activeTransaction.isTerminal()) {
+        if (hasOpenTransition()) {
             return publish(Outcome.of(Outcome.Kind.CONFLICT));
         }
         Outcome drained = null;
@@ -727,9 +786,15 @@ final class AndroidPushRebindCoordinator {
     private Outcome terminate(Transaction handle, Outcome outcome) {
         if (handle == activeTransaction) {
             activeTransaction = null;
+            storage.releaseLocalRebind(handle);
         }
         handle.terminate(outcome);
         return outcome;
+    }
+
+    private boolean hasOpenTransition() {
+        return storage.hasLocalRebind()
+            || (activeTransaction != null && !activeTransaction.isTerminal());
     }
 
     private Outcome replayTerminalOutcome(Transaction handle) {
