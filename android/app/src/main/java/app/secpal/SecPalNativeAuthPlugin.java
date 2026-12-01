@@ -68,7 +68,7 @@ public class SecPalNativeAuthPlugin extends Plugin {
         boolean retire() throws TokenStorageException;
     }
 
-    private TokenStorage tokenStorage;
+    private KeystoreTokenStorage tokenStorage;
     private KeystoreVaultRootKeyWrapper vaultRootKeyWrapper;
     private NativeAuthHttpClient httpClient;
     private NetworkState networkState;
@@ -182,6 +182,15 @@ public class SecPalNativeAuthPlugin extends Plugin {
         NativeAuthHttpClient.CancellationSignal cancellation = new NativeAuthHttpClient.CancellationSignal();
         taskExecutor.submitAuthenticated(DEFERRED_SESSION_RELEASE_REQUEST, 0, () -> {
             try {
+                try {
+                    if (!taskExecutor.completeAuthenticatedMutation(
+                        DEFERRED_SESSION_RELEASE_REQUEST, this::retainInterruptedMembershipRotation
+                    )) {
+                        return;
+                    }
+                } catch (TokenStorageException exception) {
+                    // This credential remains fenced. Other persisted releases may still be drained.
+                }
                 androidPushRebindCoordinator.cleanup(cancellation);
                 String authority = tokenStorage.getToken();
                 if (deferredSessionRelease.releases(apiBaseUrl, authority)) {
@@ -389,14 +398,123 @@ public class SecPalNativeAuthPlugin extends Plugin {
         readAuthenticatedResponse(call, httpClient::getMembershipContext);
     }
 
+    @PluginMethod
+    public void getMembershipUiAuthorization(PluginCall call) {
+        readAuthenticatedResponse(call, httpClient::getMembershipUiAuthorization);
+    }
+
+    @PluginMethod
+    public void getMembershipResourceUiAuthorization(PluginCall call) {
+        readAuthenticatedResponse(call, (origin, token, cancellation) ->
+            httpClient.getMembershipResourceUiAuthorization(
+                origin, token, call.getString("resourceKind"), call.getData().opt("resourceId"), cancellation
+            ),
+            "resourceKind", "resourceId"
+        );
+    }
+
+    @PluginMethod
+    public void selectMembership(PluginCall call) {
+        if (!requireOnlyKeys(call, "membershipId")) {
+            return;
+        }
+        String membershipId;
+        try {
+            membershipId = NativeAuthHttpClient.membershipUuid(call.getData().opt("membershipId"));
+        } catch (JSONException exception) {
+            call.reject("Invalid Android membership identifier", "INVALID_MEMBERSHIP_ID");
+            return;
+        }
+        String requestId = "membership-" + UUID.randomUUID();
+        var cancellation = new NativeAuthHttpClient.CancellationSignal();
+        AtomicBoolean settled = new AtomicBoolean(false);
+        NativeAuthTaskExecutor.SubmitResult submitted = taskExecutor.submitSessionTransition(
+            requestId, 0,
+            () -> {
+                try {
+                    String origin = apiBaseUrl;
+                    String token = readActiveAuthority(origin);
+                    if (token == null) {
+                        taskExecutor.deferSessionTransitionCompletion(requestId, () -> settleOnce(
+                            settled, () -> call.reject("Android auth token is not available", "NO_STORED_TOKEN")
+                        ));
+                        return;
+                    }
+                    requireNetworkConnection();
+                    if (!taskExecutor.completeAuthenticatedMutation(requestId, () ->
+                        androidPushIdentityStorage.retireRegistrationForSession(origin, token, false)
+                    )) {
+                        return;
+                    }
+                    if (!androidPushRebindCoordinator.completeSessionRelease(origin, token, cancellation)) {
+                        taskExecutor.deferSessionTransitionCompletion(requestId, () -> {
+                            settleOnce(settled, () -> call.reject(
+                                "Previous Android push registration cleanup is pending", "PUSH_CLEANUP_PENDING"
+                            ));
+                            retryDeferredSessionRelease();
+                        });
+                        return;
+                    }
+                    if (!taskExecutor.completeAuthenticatedMutation(requestId, () ->
+                        tokenStorage.beginMembershipRotation(origin, token)
+                    )) {
+                        return;
+                    }
+                    NativeAuthHttpClient.MembershipSelection selection;
+                    try {
+                        selection = httpClient.selectMembership(origin, token, membershipId, cancellation);
+                    } catch (NativeAuthHttpClient.UnavailableMembershipException exception) {
+                        taskExecutor.completeAuthenticatedMutation(requestId, tokenStorage::cancelUnchangedMembershipRotation);
+                        throw exception;
+                    }
+                    try {
+                        if (!taskExecutor.completeAuthenticatedMutation(requestId, () ->
+                            tokenStorage.saveToken(selection.token())
+                        )) {
+                            requestDeferredRelease(origin, selection.token());
+                            return;
+                        }
+                    } catch (TokenStorageException exception) {
+                        requestDeferredRelease(origin, selection.token());
+                        throw exception;
+                    }
+                    taskExecutor.deferSessionTransitionCompletion(requestId, () -> {
+                        settleOnce(settled, () -> call.resolve(selection.context()));
+                        retryDeferredSessionRelease();
+                    });
+                } catch (IOException | JSONException | NativeAuthHttpException | NetworkUnavailableException exception) {
+                    taskExecutor.deferSessionTransitionCompletion(requestId, () -> {
+                        settleOnce(settled, () -> rejectCall(call, exception));
+                        retryDeferredSessionRelease();
+                    });
+                } catch (TokenStorageException exception) {
+                    taskExecutor.deferSessionTransitionCompletion(requestId, () -> {
+                        settleOnce(settled, () -> call.reject(
+                            "Failed to commit Android membership selection", "TOKEN_STORAGE_ERROR"
+                        ));
+                        retryDeferredSessionRelease();
+                    });
+                }
+            },
+            reason -> cancellation.cancel(),
+            reason -> settleOnce(settled, () -> call.reject(cancellationMessage(reason), reason)),
+            exception -> settleOnce(settled, () -> call.reject(
+                "Android native auth operation failed unexpectedly", "NATIVE_AUTH_INTERNAL_ERROR"
+            ))
+        );
+        if (submitted != NativeAuthTaskExecutor.SubmitResult.ACCEPTED) {
+            settleOnce(settled, () -> rejectSubmission(call, submitted));
+        }
+    }
+
     @FunctionalInterface
     private interface AuthenticatedReader {
         JSObject read(String origin, String token, NativeAuthHttpClient.CancellationSignal cancellation)
             throws IOException, JSONException, NativeAuthHttpException;
     }
 
-    private void readAuthenticatedResponse(PluginCall call, AuthenticatedReader reader) {
-        if (!requireOnlyKeys(call)) {
+    private void readAuthenticatedResponse(PluginCall call, AuthenticatedReader reader, String... keys) {
+        if (!requireOnlyKeys(call, keys)) {
             return;
         }
         String requestId = UUID.randomUUID().toString();
@@ -610,6 +728,7 @@ public class SecPalNativeAuthPlugin extends Plugin {
 
                     AtomicBoolean replacementSucceeded = new AtomicBoolean(false);
                     if (!taskExecutor.completeAuthenticatedMutation(requestId, () -> {
+                        retainInterruptedMembershipRotation();
                         if (originChanged
                             || (previousPushRuntime != null
                                 && !previousPushRuntime.sameRegistrationConfiguration(nextPushRuntime))) {
@@ -752,6 +871,9 @@ public class SecPalNativeAuthPlugin extends Plugin {
             0,
             () -> {
                 try {
+                    if (!taskExecutor.completeAuthenticatedMutation(requestId, this::retainInterruptedMembershipRotation)) {
+                        return;
+                    }
                     String tokenForServerRevocation = readStoredTokenForRuntimeMutation(tokenStorage);
                     JSObject previousBootstrap = getPersistedRuntimeBootstrap();
                     AndroidPushRuntimeMetadata previousPushRuntime = previousBootstrap == null
@@ -1506,7 +1628,16 @@ public class SecPalNativeAuthPlugin extends Plugin {
         return deferredSessionRelease.releases(origin, authority) ? null : authority;
     }
 
+    private void retainInterruptedMembershipRotation() throws TokenStorageException {
+        var interrupted = tokenStorage.pendingMembershipRotation();
+        if (interrupted != null) {
+            deferredSessionRelease.request(interrupted.origin(), interrupted.token());
+            tokenStorage.clearToken();
+        }
+    }
+
     private void replaceNativeCredential(String origin, String replacement) throws TokenStorageException {
+        retainInterruptedMembershipRotation();
         String previous = tokenStorage.getToken();
         if (!Objects.equals(previous, replacement)) {
             androidPushIdentityStorage.retireRegistrationForSession(origin, previous, false);

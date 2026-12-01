@@ -751,6 +751,16 @@ describe("native auth bridge bootstrap injection", () => {
         preference: "ask",
         memberships: [],
       }),
+      selectMembership: vi.fn().mockResolvedValue({
+        preference: "ask",
+        memberships: [],
+      }),
+      getMembershipUiAuthorization: vi
+        .fn()
+        .mockResolvedValue({ authorization: null }),
+      getMembershipResourceUiAuthorization: vi
+        .fn()
+        .mockResolvedValue({ authorization: null }),
       isNetworkAvailable: vi.fn().mockResolvedValue({ available: true }),
       isVaultDeviceBoundWrapperAvailable: vi
         .fn()
@@ -807,6 +817,12 @@ describe("native auth bridge bootstrap injection", () => {
       login(credentials: { email: string; password: string }): Promise<unknown>;
       logout(): Promise<void>;
       getMembershipContext(): Promise<unknown>;
+      selectMembership(membershipId: string): Promise<unknown>;
+      getMembershipUiAuthorization(): Promise<unknown>;
+      getMembershipResourceUiAuthorization(
+        resourceKind: string,
+        resourceId: string
+      ): Promise<unknown>;
       setRuntimeBootstrap(bootstrap: Record<string, unknown>): Promise<string>;
       loginWithPasskey?(): Promise<unknown>;
       getPasskeyCapabilities?(): Promise<{
@@ -899,6 +915,21 @@ describe("native auth bridge bootstrap injection", () => {
     await expect(response.text()).resolves.toBe('{"ok":true}');
     expect(browserFetch).not.toHaveBeenCalled();
 
+    const membershipId = "0193c0c4-9c00-7000-8000-000000000001";
+    await bridge.selectMembership(membershipId);
+    expect(plugin.selectMembership).toHaveBeenCalledWith({ membershipId });
+    await expect(bridge.getMembershipUiAuthorization()).resolves.toEqual({
+      authorization: null,
+    });
+    await expect(
+      bridge.getMembershipResourceUiAuthorization("customer", membershipId)
+    ).resolves.toEqual({
+      authorization: null,
+    });
+    expect(plugin.getMembershipResourceUiAuthorization).toHaveBeenCalledWith({
+      resourceKind: "customer",
+      resourceId: membershipId,
+    });
     const membership = { preference: "ask", memberships: [] };
     let finishRead!: (value: typeof membership) => void;
     plugin.getMembershipContext.mockImplementationOnce(

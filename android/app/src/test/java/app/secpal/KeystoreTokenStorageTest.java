@@ -19,6 +19,29 @@ import org.junit.Test;
 public class KeystoreTokenStorageTest {
 
     @Test
+    public void membershipRotationFencesTheOldTokenAcrossRestartUntilDefinitiveCompletion()
+        throws Exception {
+        InMemorySharedPreferences preferences = new InMemorySharedPreferences();
+        FakeTokenCipher cipher = new FakeTokenCipher();
+        String origin = "https://api.secpal.dev";
+        KeystoreTokenStorage first = new KeystoreTokenStorage(preferences, cipher);
+        first.saveToken("old-membership-token");
+        first.beginMembershipRotation(origin, "old-membership-token");
+
+        KeystoreTokenStorage restarted = new KeystoreTokenStorage(preferences, cipher);
+        assertNull(restarted.getToken());
+        assertEquals(origin, restarted.pendingMembershipRotation().origin());
+        assertEquals("old-membership-token", restarted.pendingMembershipRotation().token());
+        restarted.cancelUnchangedMembershipRotation();
+        assertEquals("old-membership-token", first.getToken());
+
+        first.beginMembershipRotation(origin, "old-membership-token");
+        first.saveToken("new-membership-token");
+        assertNull(restarted.pendingMembershipRotation());
+        assertEquals("new-membership-token", restarted.getToken());
+    }
+
+    @Test
     public void saveAndLoadRoundTripUsesInjectedCipher() throws Exception {
         KeystoreTokenStorage storage = new KeystoreTokenStorage(new InMemorySharedPreferences(), new FakeTokenCipher());
 
