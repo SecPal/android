@@ -82,6 +82,16 @@ public class AndroidPushRegistrationCoordinatorTest {
     }
 
     @Test
+    public void forbiddenRegistrationDoesNotInvalidateTheNativeSession() {
+        transport.response = new AndroidPushRegistrationCoordinator.Transport.Response(403, null);
+        var client = coordinator(client("1.2.3", 7));
+        var receipt = new AndroidPushRuntimeManager.TokenReceipt(TOKEN, false, () -> true);
+        assertEquals(AndroidPushRegistrationCoordinator.Outcome.Kind.RETRYABLE_FAILURE,
+            client.receiveToken(API_ORIGIN, 3, AUTHORITY, receipt,
+                new NativeAuthHttpClient.CancellationSignal()).kind());
+    }
+
+    @Test
     public void retirementPreservesOriginalAuthorityAndRequiresFreshFcmToken() throws Exception {
         var client = coordinator(client("1.2.3", 7));
         var cancellation = new NativeAuthHttpClient.CancellationSignal();

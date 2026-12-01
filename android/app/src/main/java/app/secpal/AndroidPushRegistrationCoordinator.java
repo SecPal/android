@@ -454,7 +454,7 @@ final class AndroidPushRegistrationCoordinator {
                 return publish(Outcome.success(lifecycleEvent));
             }
             cancellation.throwIfCancelled();
-            if (response.statusCode() == 401 || response.statusCode() == 403) {
+            if (response.statusCode() == 401) {
                 return publishForCurrentAttempt(
                     attempt,
                     Outcome.of(Outcome.Kind.AUTHENTICATION_REJECTED)
@@ -492,8 +492,7 @@ final class AndroidPushRegistrationCoordinator {
             }
             return publish(Outcome.of(Outcome.Kind.CANCELLED));
         } catch (NativeAuthHttpException exception) {
-            if (exception.getStatusCode() == 401
-                || exception.getStatusCode() == 403) {
+            if (exception.getStatusCode() == 401) {
                 return publishForCurrentAttempt(
                     attempt,
                     Outcome.of(Outcome.Kind.AUTHENTICATION_REJECTED)
