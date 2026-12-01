@@ -6,6 +6,7 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -15,6 +16,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -26,6 +28,16 @@ STATUS_URL = "https://android.googleapis.com/attestation/status"
 DOMAIN = b"SecPal work endpoint proof v1\0"
 RUNNER = "io.secpal.test/androidx.test.runner.AndroidJUnitRunner"
 TEST = "app.secpal.WorkEndpointHardwareQualificationTest"
+TEST_METHOD = "exchangeWithQualificationVerifier"
+TEST_DESCRIPTOR = ("L" + TEST.replace(".", "/") + ";").encode()
+INSTRUMENTATION_CLASSES = {
+    ("L" + RUNNER.split("/", 1)[1].replace(".", "/") + ";").encode(),
+    b"Landroidx/test/ext/junit/runners/AndroidJUnit4;",
+    b"Landroidx/test/platform/app/InstrumentationRegistry;",
+    b"Lorg/junit/Test;",
+    b"Lorg/junit/runner/JUnitCore;",
+    TEST_DESCRIPTOR,
+}
 PACKAGES = ("io.secpal", "io.secpal.test")
 MAX_INPUT = 4 * 1024 * 1024
 ANDROID_USER = r"(?:0|[1-9][0-9]*)"
@@ -165,6 +177,34 @@ def artifact_identity(tools, path, package):
     return int(match[2] or "0"), signers[0].decode()
 
 
+def dex_definitions(dump):
+    sections = re.split(rb"^Class #([0-9]+)( annotations:| +-)\n", dump, flags=re.M)
+    annotations = {}
+    definitions = {}
+    for index, kind, block in zip(sections[1::3], sections[2::3], sections[3::3]):
+        if kind == b" annotations:":
+            annotations[index] = block
+            continue
+        descriptor = re.search(rb"^  Class descriptor\s*:\s*'(L[^'\r\n]+;)'$", block, re.M)
+        require(descriptor is not None and descriptor[1] not in definitions, "apk_dex")
+        has_test = False
+        if descriptor[1] == TEST_DESCRIPTOR:
+            method = TEST_METHOD.encode()
+            annotated = re.search(
+                rb"^Annotations on method #[0-9]+ '" + method + rb"'\n((?:  VISIBILITY[^\n]+\n)+)",
+                annotations.get(index, b""), re.M,
+            )
+            has_test = bool(
+                annotated and b"  VISIBILITY_RUNTIME Lorg/junit/Test;\n" in annotated[1]
+                and re.search(rb"^      name +: '" + method + rb"'\n"
+                              rb"      type +: '\(\)V'\n"
+                              rb"      access +: 0x0001 \(PUBLIC\)$", block, re.M)
+            )
+        definitions[descriptor[1]] = has_test
+    require(definitions, "apk_dex")
+    return definitions
+
+
 def defined_dex_classes(tools, apk):
     with ZipFile(apk) as archive, tempfile.TemporaryDirectory(prefix="work-dex.") as directory:
         dex_files = [
@@ -172,24 +212,62 @@ def defined_dex_classes(tools, apk):
             if re.fullmatch(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", entry.filename)
         ]
         require(dex_files and len({entry.filename for entry in dex_files}) == len(dex_files), "apk_dex")
-        classes = set()
+        classes = {}
         dex = Path(directory) / "classes.dex"
         for entry in dex_files:
             with archive.open(entry) as source, dex.open("wb") as target:
                 shutil.copyfileobj(source, target)
-            dump = run("dexdump", tools / "dexdump", dex).stdout
-            classes.update(re.findall(rb"^\s*Class descriptor\s*:\s*'(L[^'\r\n]+;)'\s*$", dump, re.M))
-        require(classes, "apk_dex")
+            dump = run("dexdump", tools / "dexdump", "-a", dex).stdout
+            definitions = dex_definitions(dump)
+            require(classes.keys().isdisjoint(definitions), "apk_dex")
+            classes.update(definitions)
         return classes
 
 
 def verify_instrumentation_classes(tools, work, test):
-    required = {
-        ("L" + name.replace(".", "/") + ";").encode("ascii")
-        for name in (RUNNER.split("/", 1)[1], TEST)
+    test_classes = defined_dex_classes(tools, test)
+    work_classes = defined_dex_classes(tools, work)
+    require(INSTRUMENTATION_CLASSES <= test_classes.keys(), "instrumentation_dex")
+    require(test_classes[TEST_DESCRIPTOR], "instrumentation_dex_method")
+    require(INSTRUMENTATION_CLASSES.isdisjoint(work_classes), "instrumentation_dex_isolation")
+
+
+def instrumentation_result(output, action):
+    label = "instrumentation_" + action
+    require(len(output) <= MAX_INPUT, label + "_output")
+    # AOSP am instrument -r emits status bundles followed by numeric status codes.
+    # AndroidX reports the exact method at both its START (1) and OK (0) events.
+    parts = re.split(rb"^INSTRUMENTATION_STATUS_CODE: (-?[0-9]+)\r?$", output, flags=re.M)
+    require(re.findall(rb"^INSTRUMENTATION_CODE: ([^\r\n]+)", output, re.M) == [b"-1"]
+            and parts[-1].strip().splitlines()[-1:] == [b"INSTRUMENTATION_CODE: -1"]
+            and not re.search(rb"^(?:INSTRUMENTATION_FAILED:|onError:|INSTRUMENTATION_RESULT: shortMsg=)",
+                              output, re.M), label + "_completion")
+    codes = parts[1::2]
+    require([code for code in codes if code != b"2"] == [b"1", b"0"],
+            label + "_test")
+    fields = {
+        b"class": TEST.encode(),
+        b"test": TEST_METHOD.encode(),
+        b"numtests": b"1",
     }
-    require(required <= defined_dex_classes(tools, test), "instrumentation_dex")
-    require(required.isdisjoint(defined_dex_classes(tools, work)), "instrumentation_dex_isolation")
+    for block, code in zip(parts[::2], codes):
+        if code in (b"1", b"0"):
+            for name, value in fields.items():
+                require(re.findall(rb"^INSTRUMENTATION_STATUS: " + name + rb"=(.*?)\r?$", block, re.M)
+                        == [value], label + "_test")
+    statuses = rb"^INSTRUMENTATION_STATUS: secpalWorkQualificationResult=(.*?)\r?$"
+    values = re.findall(statuses, output, re.M)
+    if action == "discard":
+        require(codes == [b"1", b"0"] and not values, label + "_evidence")
+        return None
+    require(codes == [b"1", b"2", b"0"] and len(values) == 1
+            and re.findall(statuses, parts[2], re.M) == values, label + "_evidence")
+    try:
+        result = document(values[0])
+    except (QualificationError, ValueError) as error:
+        raise QualificationError(label + "_evidence") from error
+    require(isinstance(result, dict), label + "_evidence")
+    return result
 
 
 class Device:
@@ -206,8 +284,8 @@ class Device:
         require(re.fullmatch(ANDROID_USER, user), "android_user")
         self.user = user
 
-    def call(self, *args, timeout=60):
-        return run("adb_" + args[0], self.adb, "-s", self.serial, *args,
+    def call(self, *args, timeout=60, label=None):
+        return run(label or "adb_" + args[0], self.adb, "-s", self.serial, *args,
                    timeout=timeout).stdout
 
     def property(self, name):
@@ -255,19 +333,14 @@ class Device:
 
     def instrument(self, action, enrollment, proof=None):
         args = ["shell", "am", "instrument", "-w", "-r", "--user", self.user,
-                "-e", "class", TEST, "-e", "secpalWorkQualification", action,
+                "-e", "class", TEST + "#" + TEST_METHOD, "-e", "secpalWorkQualification", action,
                 "-e", "secpalWorkEnrollmentNonce", enrollment]
         if proof is not None:
             args += ["-e", "secpalWorkProofNonce", proof]
-        output = self.call(*args, RUNNER, timeout=90)
-        require(re.findall(rb"^INSTRUMENTATION_CODE: ([^\r\n]+)", output, re.M) == [b"-1"]
-                and re.search(rb"^OK \(1 test\)\r?$", output, re.M), "instrumentation_" + action)
-        if action == "discard":
-            return None
-        values = re.findall(rb"^INSTRUMENTATION_STATUS: secpalWorkQualificationResult=(.+?)\r?$",
-                            output, re.M)
-        require(len(values) == 1, "instrumentation_evidence")
-        return document(values[0])
+        label = "instrumentation_" + action + "_command"
+        result = run(label, self.adb, "-s", self.serial, *args, RUNNER, timeout=90)
+        require(result.returncode == 0 and not result.stderr.strip(), label)
+        return instrumentation_result(result.stdout, action)
 
 
 def verify_attestation(directory, verifier, chain, nonce, signer, version, model, denied):
@@ -363,20 +436,67 @@ def inspect_prepared(args):
     return scope, work, test, version, signer
 
 
+def interrupt_trial(_signum, _frame):
+    raise QualificationError("interrupted")
+
+
+@contextmanager
+def installed_trial(device, work, test, enrollment):
+    attempted = []
+    ready = False
+    failure = None
+    try:
+        for path, package in ((work, PACKAGES[0]), (test, PACKAGES[1])):
+            attempted.append(package)
+            installed = device.call("install", "-t", "--user", device.user, path, timeout=180,
+                                    label="install_" + package)
+            require(installed.splitlines()[-1:] == [b"Success"], "install_output_" + package)
+            require(package in device.packages(device.user), "installed_package_" + package)
+        ready = True
+        yield
+    except QualificationError as error:
+        failure = error
+        raise
+    finally:
+        # A terminated adb client may leave instrumentation running on the device.
+        # Finish bounded cleanup on the selected user before honoring another signal.
+        dispositions = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+        cleanup = []
+        try:
+            if ready:
+                try:
+                    device.call("shell", "am", "force-stop", "--user", device.user, PACKAGES[0],
+                                label="stop_qualification_process")
+                    device.instrument("discard", enrollment)
+                except QualificationError as error:
+                    cleanup.append(str(error))
+            for package in reversed(attempted):
+                try:
+                    users = device.users()
+                    require(all(package not in device.packages(user, include_uninstalled=True)
+                                for user in users if user != device.user), "package_in_another_user")
+                    if package in device.packages(device.user, include_uninstalled=True):
+                        uninstalled = device.call("uninstall", package, label="uninstall_" + package)
+                        require(uninstalled.strip() == b"Success", "uninstall_output")
+                    require(all(package not in device.packages(user, include_uninstalled=True)
+                                for user in device.users()), "package_cleanup")
+                except QualificationError as error:
+                    cleanup.append(f"{package}:{error}")
+        finally:
+            for sig, disposition in dispositions.items():
+                signal.signal(sig, disposition)
+        if cleanup:
+            prefix = f"{failure}; " if failure is not None else ""
+            raise QualificationError(prefix + "device_cleanup_required (" + ", ".join(cleanup) + ")")
+
+
 def qualify(args, directory):
     scope, work, test, version, signer = inspect_prepared(args)
     denied, status_body, status, status_deadline = revocations()
     device = Device(args.adb)
     model, sdk = device.preflight()
     enrollment = encode(secrets.token_bytes(32))
-    attempted = []
-    accepted = None
-    try:
-        for path, package in ((work, PACKAGES[0]), (test, PACKAGES[1])):
-            attempted.append(package)
-            installed = device.call("install", "-t", "--user", device.user, path, timeout=180)
-            require(installed.splitlines()[-1:] == [b"Success"], "install_output")
-            require(package in device.packages(device.user), "installed_package")
+    with installed_trial(device, work, test, enrollment):
         enrollment_expires = time.monotonic() + 120
         evidence = device.instrument("enroll", enrollment)
         require(set(evidence) == {"version", "attestation_chain"} and evidence["version"] == 1,
@@ -393,26 +513,6 @@ def qualify(args, directory):
         signature = decode(response["signature_der"], 80)
         require(8 <= len(signature) <= 72, "ecdsa_der_size")
         proof.verify_with_negative_cases(signature)
-    finally:
-        cleanup = []
-        if attempted == list(PACKAGES):
-            try:
-                if PACKAGES[1] in device.packages(device.user):
-                    device.instrument("discard", enrollment)
-            except QualificationError:
-                cleanup.append("discard")
-        for package in reversed(attempted):
-            try:
-                users = device.users()
-                require(all(package not in device.packages(user) for user in users if user != device.user),
-                        "package_in_another_user")
-                if package in device.packages(device.user, include_uninstalled=True):
-                    require(device.call("uninstall", package).strip() == b"Success", "uninstall_output")
-                require(all(package not in device.packages(user, include_uninstalled=True)
-                            for user in device.users()), "package_cleanup")
-            except QualificationError:
-                cleanup.append(package)
-        require(not cleanup, "device_cleanup_required")
     require(time.monotonic() < status_deadline, "status_freshness")
     summary = {
         "profile": "secpal-work-endpoint-qualification-v1",
@@ -452,6 +552,8 @@ def main():
     mode.add_argument("--check-status", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, interrupt_trial)
     try:
         with tempfile.TemporaryDirectory(prefix="secpal-work-proof.") as tmp:
             directory = Path(tmp)

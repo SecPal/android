@@ -3,6 +3,8 @@
 
 package app.secpal;
 
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -46,6 +48,8 @@ public final class WorkEndpointHardwareQualificationTest {
         String action = arguments.getString("secpalWorkQualification");
         assumeTrue("Physical Work endpoint qualification is opt-in", action != null);
 
+        assertEquals("Unexpected target application", "io.secpal",
+            InstrumentationRegistry.getInstrumentation().getTargetContext().getPackageName());
         String enrollment = arguments.getString("secpalWorkEnrollmentNonce");
         byte[] attestationChallenge = nonce(enrollment);
         String alias = PREFIX + enrollment;
@@ -63,6 +67,7 @@ public final class WorkEndpointHardwareQualificationTest {
                 break;
             case "discard":
                 store.deleteEntry(alias);
+                assertFalse("Qualification key still present", store.containsAlias(alias));
                 break;
             default:
                 throw new IllegalArgumentException("Invalid Work qualification action");

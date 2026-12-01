@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
 umask 077
+step=source_checkout
+trap 'printf "Work qualification stopped: %s\n" "$step" >&2' ERR
 
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
@@ -35,10 +37,12 @@ esac
 git -C "$repo" cat-file -e "$work_commit^{commit}"
 test -z "$(git -C "$repo" status --porcelain -- android/work/src/androidTest scripts/work-qualification)"
 if [[ "$prepare_only" == false ]]; then
+  step=protected_work_revision
   candidate=$(gh pr view 718 -R SecPal/android --json state,mergeCommit --jq 'select(.state == "MERGED") | .mergeCommit.oid')
   test "$work_commit" = "$candidate"
   test "$(gh api "repos/SecPal/android/commits/$work_commit" --jq .commit.verification.verified)" = true
 fi
+step=qualification_toolchain
 "$java" -version 2>&1 | rg -q 'version "21([."]|$)'
 test -x "$sdk/platform-tools/adb"
 test -x "$build_tools/aapt2"
@@ -48,6 +52,7 @@ test "$(node -p 'process.versions.node.split(".")[0]')" = 26
 command -v openssl >/dev/null
 
 # All transitory source, APKs and lab signing material live on a private disk.
+step=private_build_directory
 scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/secpal-work-qualification.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 export TMPDIR="$scratch"
@@ -58,10 +63,14 @@ unset SECPAL_DPC_KEYSTORE_PATH SECPAL_DPC_KEYSTORE_PASSWORD SECPAL_DPC_KEY_ALIAS
 unset SECPAL_DPC_CERT_SHA256
 mkdir "$scratch/work" "$scratch/prepared"
 
+step=work_source_archive
 git -C "$repo" archive "$work_commit" | tar -xf - -C "$scratch/work"
+step=instrumentation_overlay
 git -C "$repo" archive "$harness" -- android/work/src/androidTest | tar -xf - -C "$scratch/work"
 git -C "$repo" archive "$harness" -- scripts/work-qualification | tar -xf - -C "$scratch"
+step=qualification_runner_tests
 python3 -m unittest discover -s "$scratch/scripts/work-qualification" -p 'test_*.py'
+step=instrumentation_overlay
 cat >> "$scratch/work/android/work/build.gradle" <<'GRADLE'
 
 android.defaultConfig.testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
@@ -71,18 +80,20 @@ dependencies {
 }
 GRADLE
 
-(
-  cd "$scratch/work"
-  npm ci --no-audit --no-fund >&2
-  ./android/gradlew --no-daemon --max-workers=2 -p android \
-    :work:assembleDebug :work:assembleDebugAndroidTest >&2
-)
+step=work_dependency_install
+cd "$scratch/work"
+npm ci --no-audit --no-fund >&2
+step=work_apk_assembly
+./android/gradlew --no-daemon --max-workers=2 -p android \
+  :work:assembleDebug :work:assembleDebugAndroidTest >&2
+step=work_artifact_collection
 cp "$scratch/work/android/work/build/outputs/apk/debug/work-debug.apk" \
   "$scratch/prepared/"
 cp "$scratch/work/android/work/build/outputs/apk/androidTest/debug/work-debug-androidTest.apk" \
   "$scratch/prepared/"
 
 # Verify with the maintained Android certification-path library at its reviewed revision.
+step=verifier_source
 verifier_commit=621149c4ebaeeea844d6f43098687c73c4d370a3
 verifier="$scratch/keyattestation"
 git init -q "$verifier"
@@ -99,12 +110,13 @@ extensions.configure<JavaApplication> {
     mainClass.set("app.secpal.qualification.QualificationVerifierKt")
 }
 GRADLE
-(
-  cd "$verifier"
-  ./gradlew --no-daemon --max-workers=2 test installDist >&2
-)
+step=verifier_build_and_tests
+cd "$verifier"
+./gradlew --no-daemon --max-workers=2 test installDist >&2
+step=verifier_artifact_collection
 mv "$verifier/build/install/keyattestation" "$scratch/prepared/verifier"
 
+step=artifact_receipt
 python3 - "$scratch/prepared" "$work_commit" "$harness" "$verifier_commit" <<'PY'
 import hashlib
 import json
@@ -124,11 +136,21 @@ info = {
 }
 (directory / "build.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
 PY
+trap - ERR
 python3 "$scratch/scripts/work-qualification/qualify.py" --self-test
 if [[ "$prepare_only" == true ]]; then
   python3 "$scratch/scripts/work-qualification/qualify.py" \
     --inspect-apks --prepared "$scratch/prepared" --build-tools "$build_tools"
 else
   python3 "$scratch/scripts/work-qualification/qualify.py" \
-    --prepared "$scratch/prepared" --adb "$sdk/platform-tools/adb" --build-tools "$build_tools" --evidence "$evidence"
+    --prepared "$scratch/prepared" --adb "$sdk/platform-tools/adb" --build-tools "$build_tools" --evidence "$evidence" &
+  trial=$!
+  interrupt() {
+    kill -TERM "$trial" 2>/dev/null || true
+    wait "$trial" || true
+    exit "$1"
+  }
+  trap 'interrupt 130' INT
+  trap 'interrupt 143' TERM
+  wait "$trial"
 fi

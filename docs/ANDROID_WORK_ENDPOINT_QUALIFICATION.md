@@ -51,16 +51,18 @@ opt-in argument. Record the trial package and verified test certificate
 identity. A Work debug profile is scoped to the isolated trial.
 
 ```bash
-adb -s "$serial" shell am instrument -w \
-  -e class app.secpal.WorkEndpointHardwareQualificationTest \
+adb -s "$serial" shell am instrument -w -r --user "$android_user" \
+  -e class 'app.secpal.WorkEndpointHardwareQualificationTest#exchangeWithQualificationVerifier' \
   -e secpalWorkQualification enroll \
   -e secpalWorkEnrollmentNonce "$enrollment_nonce" \
   io.secpal.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-Capture the instrumentation output into a private file with a restrictive
-umask. The `secpalWorkQualificationResult` instrumentation status contains
-the verifier input. Check that the selected test passed before using it.
+The host reads the AndroidX start and pass events for the exact method
+and requires a successful instrument command completion. Only the single
+`secpalWorkQualificationResult` status bundle between those events can
+supply verifier input. Keep any local inspection of raw output in private
+storage under a restrictive umask.
 The enrollment result has `version` and `attestation_chain`. Repeat the
 command with action `prove`, the same enrollment nonce and a separately
 issued `secpalWorkProofNonce`. The proof result has `version` and
@@ -110,10 +112,13 @@ The two APKs are `work-debug.apk` and `work-debug-androidTest.apk`. Both
 use a fresh local Work debug keystore generated in the disposable build
 directory by the existing Work Gradle task. APK identity, instrumentation
 target, signing certificate and artifact digests are verified before
-installation. DEX inspection requires the AndroidX runner and the
-qualification test class in the instrumentation APK and checks their
-absence from the Work APK. The temporary keys and APKs are removed at exit. No
-production private signing key is needed. The same runner's
+installation. DEX inspection requires runtime definitions for the AndroidX
+runner, AndroidX test support, JUnit and the exact public `@Test` method.
+Those test classes must be absent from the Work APK. Android instrumentation
+executes in the Work application context and checks that context before
+opening Android Keystore. The probe adds no privileged permissions. The
+temporary keys and APKs are removed at exit. No production private signing
+key is needed. The same runner's
 `--prepare-only WORK_CANDIDATE_SHA` mode validates the local build and
 verifier without a device and produces preparation evidence only.
 
@@ -143,11 +148,14 @@ an independent short-lived challenge, an exact verifier-held context and
 the attested key. Negative tests cover invalid context, altered signature,
 another key, expiry and replay.
 
-The local run removes the lab key through the instrumentation `discard`
-action, uninstalls the two APKs and verifies their removal. If evidence
-capture is interrupted, reconnect the same device, confirm no unrelated
-Work installation appeared, remove the trial's two packages, and rerun
-with a fresh build and challenge. Disable USB debugging and withdraw the
+The local run stops any still-running qualification process before
+`discard`, confirms the alias is absent, uninstalls the trial APKs, and
+verifies their absence in every Android user. After an interrupt, let the
+runner finish the bounded cleanup. A cleanup diagnostic retains the
+original failure when both operations fail. If the device disconnects or
+the host cannot finish cleanup, reconnect the same device, confirm no
+unrelated Work installation appeared, and remove and verify the trial
+packages before another run. Disable USB debugging and withdraw the
 workstation's ADB authorization after the trial if it was enabled only
 for this work.
 

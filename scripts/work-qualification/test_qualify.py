@@ -5,10 +5,11 @@ from datetime import datetime, timezone
 from email.message import Message
 from io import BytesIO
 from pathlib import Path
+import signal
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import qualify
@@ -19,11 +20,11 @@ class InstrumentationDexTest(unittest.TestCase):
     probe = b"Lapp/secpal/WorkEndpointHardwareQualificationTest;"
 
     def test_requires_definitions_in_test_apk_and_excludes_them_from_work_apk(self):
-        def fake_dexdump(_label, _tool, dex):
+        def fake_dexdump(_label, _tool, _annotations, dex):
             return CompletedProcess([], 0, dex.read_bytes(), b"")
 
         def declared(descriptor):
-            return b"  Class descriptor  : '" + descriptor + b"'\n"
+            return b"Class #0            -\n  Class descriptor  : '" + descriptor + b"'\n"
 
         with TemporaryDirectory() as directory, patch.object(qualify, "run", side_effect=fake_dexdump):
             work = Path(directory) / "work.apk"
@@ -35,7 +36,23 @@ class InstrumentationDexTest(unittest.TestCase):
             with self.assertRaisesRegex(qualify.QualificationError, "^instrumentation_dex$"):
                 qualify.verify_instrumentation_classes(Path(directory), work, test)
             with ZipFile(test, "a") as archive:
-                archive.writestr("classes2.dex", declared(self.runner))
+                archive.writestr("classes2.dex", b"".join(
+                    declared(descriptor) for descriptor in sorted(qualify.INSTRUMENTATION_CLASSES - {self.probe})
+                ))
+            with self.assertRaisesRegex(qualify.QualificationError, "^instrumentation_dex_method$"):
+                qualify.verify_instrumentation_classes(Path(directory), work, test)
+            annotations = (b"Class #0 annotations:\n"
+                           b"Annotations on method #18 'exchangeWithQualificationVerifier'\n"
+                           b"  VISIBILITY_SYSTEM Ldalvik/annotation/Throws; value={ Ljava/lang/Exception; }\n"
+                           b"  VISIBILITY_RUNTIME Lorg/junit/Test;\n")
+            method = (b"      name          : 'exchangeWithQualificationVerifier'\n"
+                      b"      type          : '()V'\n"
+                      b"      access        : 0x0001 (PUBLIC)\n")
+            with ZipFile(test, "w") as archive:
+                archive.writestr("classes.dex", annotations + declared(self.probe) + method)
+                archive.writestr("classes2.dex", b"".join(
+                    declared(descriptor) for descriptor in sorted(qualify.INSTRUMENTATION_CLASSES - {self.probe})
+                ))
             qualify.verify_instrumentation_classes(Path(directory), work, test)
             with ZipFile(work, "a") as archive:
                 archive.writestr("classes2.dex", declared(self.runner))
@@ -105,6 +122,116 @@ class DeviceInventoryTest(unittest.TestCase):
                 users += f"\t{incomplete}\n"
                 with self.assertRaisesRegex(qualify.QualificationError, "^android_users_output$"):
                     self.device.preflight()
+
+
+class InstrumentationResultTest(unittest.TestCase):
+    test_class = b"app.secpal.WorkEndpointHardwareQualificationTest"
+    method = b"exchangeWithQualificationVerifier"
+    selector = (b"INSTRUMENTATION_STATUS: class=" + test_class
+                + b"\nINSTRUMENTATION_STATUS: numtests=1"
+                + b"\nINSTRUMENTATION_STATUS: test=" + method + b"\n")
+    started = selector + b"INSTRUMENTATION_STATUS_CODE: 1\n"
+    passed = selector + b"INSTRUMENTATION_STATUS_CODE: 0\n"
+    finished = b"INSTRUMENTATION_RESULT: stream=\nTime: 0.044\n\nOK (1 test)\n\nINSTRUMENTATION_CODE: -1\n"
+    evidence = (b'INSTRUMENTATION_STATUS: secpalWorkQualificationResult={"version":1,"signature_der":"AB"}'
+                b"\nINSTRUMENTATION_STATUS_CODE: 2\n")
+
+    def setUp(self):
+        self.device = object.__new__(qualify.Device)
+        self.device.adb = Path("/fixture/adb")
+        self.device.serial = "fixture"
+        self.device.user = "10"
+
+    def invoke(self, action, output, *, code=0, stderr=b""):
+        with patch.object(qualify, "run", return_value=CompletedProcess([], code, output, stderr)) as run:
+            result = self.device.instrument(action, "A" * 43, "B" * 42 + "A" if action == "prove" else None)
+            self.assertIn(self.test_class.decode() + "#" + self.method.decode(), run.call_args.args)
+            return result
+
+    def test_exact_started_and_passed_method_admits_only_bound_evidence(self):
+        self.assertIsNone(self.invoke("discard", (self.started + self.passed + self.finished).replace(b"\n", b"\r\n")))
+        self.assertEqual(self.invoke("prove", self.started + self.evidence + self.passed + self.finished),
+                         {"version": 1, "signature_der": "AB"})
+
+    def test_terminal_status_and_stream_are_insufficient_without_test_completion(self):
+        cases = [
+            (b"INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n", "completion"),
+            (self.finished, "test"),
+            (self.started + self.finished, "test"),
+            (self.started + self.passed.replace(self.method, b"wrongMethod") + self.finished, "test"),
+            (self.started + self.passed.replace(b"CODE: 0", b"CODE: -4") + self.finished, "test"),
+            (self.started + self.passed, "completion"),
+            (self.started + self.evidence + self.passed + self.finished, "evidence"),
+        ]
+        for output, label in cases:
+            with self.subTest(label=label), self.assertRaisesRegex(
+                qualify.QualificationError, f"^instrumentation_discard_{label}$",
+            ):
+                self.invoke("discard", output)
+
+    def test_failed_transport_and_malformed_or_ambiguous_evidence_stay_closed(self):
+        with self.assertRaisesRegex(qualify.QualificationError, "^instrumentation_discard_command$"):
+            self.invoke("discard", self.finished, code=1, stderr=b"adb: device offline")
+        for evidence in (b"", self.evidence * 2, self.evidence.replace(b'{"version":1,"signature_der":"AB"}', b"{")):
+            with self.subTest(evidence=evidence), self.assertRaisesRegex(
+                qualify.QualificationError, "^instrumentation_prove_evidence$",
+            ):
+                self.invoke("prove", self.started + evidence + self.passed + self.finished)
+
+
+class TrialCleanupTest(unittest.TestCase):
+    def setUp(self):
+        self.device = Mock(user="10")
+        self.device.users.return_value = ["0", "10"]
+        self.device.packages.side_effect = lambda user, **_kw: self.packages if user == "10" else set()
+        self.device.call.side_effect = self.call
+        self.packages = set()
+        self.operations = []
+        self.fail_install = None
+
+    def call(self, operation, *args, **_kwargs):
+        self.operations.append((operation, *args))
+        if operation == "install":
+            package = args[-1]
+            self.packages.add(package)
+            if package == self.fail_install:
+                raise qualify.QualificationError("install_interrupted")
+        elif operation == "uninstall":
+            self.packages.remove(args[0])
+        elif operation == "shell":
+            self.assertEqual(args, ("am", "force-stop", "--user", "10", "io.secpal"))
+        else:
+            self.fail(operation)
+        return b"Success\n"
+
+    def trial(self):
+        return qualify.installed_trial(self.device, *qualify.PACKAGES, "nonce")
+
+    def test_interruption_after_launch_stops_discards_and_removes_both_packages(self):
+        with self.assertRaisesRegex(qualify.QualificationError, "^interrupted$"), self.trial():
+            qualify.interrupt_trial(signal.SIGTERM, None)
+        self.device.instrument.assert_called_once_with("discard", "nonce")
+        self.assertEqual(self.operations[-3:], [
+            ("shell", "am", "force-stop", "--user", "10", "io.secpal"),
+            ("uninstall", "io.secpal.test"), ("uninstall", "io.secpal"),
+        ])
+        self.assertFalse(self.packages)
+
+    def test_initial_error_survives_discard_failure_and_uninstall_still_runs(self):
+        self.device.instrument.side_effect = qualify.QualificationError("instrumentation_discard_completion")
+        with self.assertRaisesRegex(
+            qualify.QualificationError,
+            r"^instrumentation_enroll_completion; device_cleanup_required \(instrumentation_discard_completion\)$",
+        ), self.trial():
+            raise qualify.QualificationError("instrumentation_enroll_completion")
+        self.assertFalse(self.packages)
+
+    def test_partial_install_is_removed_without_launching_discard(self):
+        self.fail_install = "io.secpal.test"
+        with self.assertRaisesRegex(qualify.QualificationError, "^install_interrupted$"), self.trial():
+            self.fail("A failed install must prevent the trial")
+        self.device.instrument.assert_not_called()
+        self.assertFalse(self.packages)
 
 
 class StatusFreshnessTest(unittest.TestCase):
