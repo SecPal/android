@@ -10,26 +10,22 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-import android.content.Context;
-import android.content.ContextWrapper;
 import android.content.SharedPreferences;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
-import org.robolectric.RuntimeEnvironment;
 
 @RunWith(RobolectricTestRunner.class)
 public class AndroidPushIdentityStorageTest {
@@ -40,26 +36,62 @@ public class AndroidPushIdentityStorageTest {
         "fcm-token-one-1234567890abcdefghijklmnopqrstuvwxyz";
 
     @Test
-    public void recreatedPluginContextsShareTheProcessStorageOwner() throws Exception {
-        Context application = RuntimeEnvironment.getApplication();
-        Context first = new ContextWrapper(application);
-        Context recreated = new ContextWrapper(application);
-        CountDownLatch begin = new CountDownLatch(1);
-        var workers = Executors.newFixedThreadPool(2);
+    public void twoStorageInstancesCannotLoseAConcurrentStagedRebind() throws Exception {
+        InMemorySharedPreferences preferences = new InMemorySharedPreferences();
+        MemoryCipher cipher = new MemoryCipher();
+        AtomicInteger ids = new AtomicInteger();
+        AndroidPushIdentityStorage rebind = createStorage(preferences, cipher, ids);
+        String identity = rebind.bindRuntime(API_ORIGIN, 3).installationId();
+        rebind.recordToken(API_ORIGIN, 3, identity, TOKEN);
+        rebind.markRegistered(rebind.snapshot(), fingerprint('a'), fingerprint('b'));
+        CountDownLatch saving = new CountDownLatch(1);
+        CountDownLatch finishWrite = new CountDownLatch(1);
+        AndroidPushIdentityStorage registration = createStorage(preferences, new TokenCipher() {
+            @Override
+            public EncryptedTokenPayload encrypt(String plaintext) throws TokenStorageException {
+                saving.countDown();
+                try {
+                    assertTrue(finishWrite.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(exception);
+                }
+                return cipher.encrypt(plaintext);
+            }
+
+            @Override
+            public String decrypt(EncryptedTokenPayload payload) throws TokenStorageException {
+                return cipher.decrypt(payload);
+            }
+        }, ids);
+        var refresh = new FutureTask<>(
+            () -> registration.recordToken(API_ORIGIN, 3, identity, TOKEN + "-updated")
+        );
+        var stage = new FutureTask<Void>(() -> {
+            rebind.prepareRuntimeRebind(NEXT_API_ORIGIN, AUTH_TOKEN);
+            return null;
+        });
+        Thread refreshThread = new Thread(refresh);
+        Thread stageThread = new Thread(stage);
+        refreshThread.start();
         try {
-            var before = workers.submit(() -> {
-                assertTrue(begin.await(5, TimeUnit.SECONDS));
-                return AndroidPushIdentityStorage.forApplication(first);
-            });
-            var after = workers.submit(() -> {
-                assertTrue(begin.await(5, TimeUnit.SECONDS));
-                return AndroidPushIdentityStorage.forApplication(recreated);
-            });
-            begin.countDown();
-            assertSame(before.get(5, TimeUnit.SECONDS), after.get(5, TimeUnit.SECONDS));
+            assertTrue(saving.await(5, TimeUnit.SECONDS));
+            stageThread.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (!stage.isDone() && stageThread.getState() != Thread.State.BLOCKED
+                && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+            }
+            assertTrue(stage.isDone() || stageThread.getState() == Thread.State.BLOCKED);
         } finally {
-            workers.shutdownNow();
+            finishWrite.countDown();
         }
+        refresh.get(5, TimeUnit.SECONDS);
+        stage.get(5, TimeUnit.SECONDS);
+        AndroidPushIdentityStorage.State stored = rebind.load();
+        assertEquals(TOKEN + "-updated", stored.token());
+        assertEquals(NEXT_API_ORIGIN, stored.pendingRebindApiOrigin());
+        assertEquals(AUTH_TOKEN, stored.pendingRebindAuthToken());
     }
 
     @Test
