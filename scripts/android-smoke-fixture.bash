@@ -9,6 +9,7 @@ state="${RUNNER_TEMP:?}/secpal-android-smoke-api"
 api="smoke-api"
 postgres=secpal-android-smoke-postgres
 proxy=secpal-android-smoke-https
+proxy_image=secpal-android-smoke-https:local
 emulator_host=10.0.2.2
 https_port=18443
 api_port=38080
@@ -29,6 +30,7 @@ start() {
   test "$(git -C "$api" rev-parse HEAD)" = "$SECPAL_SMOKE_API_SHA"
   test -z "$(git -C "$api" status --porcelain --untracked-files=all)"
   mkdir -m 700 "$state"
+  date -u +%s > "$state/started"
   printf 'API SHA: %s\n' "$SECPAL_SMOKE_API_SHA"
 
   mark fixture_database
@@ -95,25 +97,14 @@ PHP
   mark fixture_api_http
   launch_api api serve --host 127.0.0.1 --port "$api_port" --no-reload
 
-  mark fixture_tls_ca
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
-    -subj '/CN=SecPal isolated Android smoke CA' -days 1 \
-    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
-    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
-    -addext 'subjectKeyIdentifier=hash' \
-    -keyout "$state/ca.key" -out "$state/ca.pem" > "$state/tls.log" 2>&1
-  mark fixture_tls_leaf
-  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
-    -subj "/CN=$emulator_host" -keyout "$state/https.key" -out "$state/https.csr" >> "$state/tls.log" 2>&1
-  printf '%s\n' "subjectAltName=IP:$emulator_host" 'extendedKeyUsage=serverAuth' \
-    'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' \
-    'subjectKeyIdentifier=hash' 'authorityKeyIdentifier=keyid,issuer' > "$state/https-extensions"
-  openssl x509 -req -in "$state/https.csr" -CA "$state/ca.pem" -CAkey "$state/ca.key" \
-    -days 1 -extfile "$state/https-extensions" -out "$state/https.pem" >> "$state/tls.log" 2>&1
-  mark fixture_tls_certificate_admission
-  openssl verify -x509_strict -verify_ip "$emulator_host" -CAfile "$state/ca.pem" "$state/https.pem" >> "$state/tls.log" 2>&1
-  unlink "$state/ca.key"
+  prepare_tls_identity
 
+  mark fixture_tls_proxy_packages
+  docker build --tag "$proxy_image" - > "$state/proxy-build.log" 2>&1 <<'DOCKERFILE'
+FROM docker.io/library/nginx:1.30.8-alpine3.24-slim@sha256:e9eaa7298465eab06d618c51556fdcf3fb5061f9ff40bd28ee898fbd7ee7f900
+RUN apk add --no-cache --upgrade 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'
+DOCKERFILE
+  touch "$state/proxy-image-owned"
   mark fixture_tls_proxy
   cat > "$state/nginx.conf" <<NGINX
 pid /tmp/nginx.pid;
@@ -138,11 +129,56 @@ NGINX
   docker run --detach --rm --name "$proxy" --network host --entrypoint nginx \
     -v "$state/nginx.conf:/fixture/nginx.conf:ro" -v "$state/https.pem:/fixture/https.pem:ro" \
     -v "$state/https.key:/fixture/https.key:ro" \
-    nginx:1.30.8-alpine3.24-slim@sha256:e9eaa7298465eab06d618c51556fdcf3fb5061f9ff40bd28ee898fbd7ee7f900 \
+    "$proxy_image" \
     -c /fixture/nginx.conf -g 'daemon off;' >/dev/null
 
+  verify_fixture_api
+
+  mark fixture_apk_trust
+  test ! -e "$res/xml/network_security_config.xml"
+  test ! -e "$res/raw/secpal_smoke_ca.pem"
+  touch "$state/apk-trust-owned"
+  install -d "$res/xml" "$res/raw"
+  install -m 644 "$state/ca.pem" "$res/raw/secpal_smoke_ca.pem"
+  cat > "$res/xml/network_security_config.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors><certificates src="system" /></trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">$emulator_host</domain>
+        <trust-anchors><certificates src="@raw/secpal_smoke_ca" overridePins="false" /></trust-anchors>
+    </domain-config>
+</network-security-config>
+XML
+  printf 'origin=%s\n' "$origin" >> "${GITHUB_OUTPUT:?}"
+}
+
+prepare_tls_identity() {
+  mark fixture_tls_ca
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+    -subj '/CN=SecPal isolated Android smoke CA' -days 1 \
+    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -addext 'subjectKeyIdentifier=hash' \
+    -keyout "$state/ca.key" -out "$state/ca.pem" > "$state/tls.log" 2>&1
+  mark fixture_tls_leaf
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+    -subj "/CN=$emulator_host" -keyout "$state/https.key" -out "$state/https.csr" >> "$state/tls.log" 2>&1
+  printf '%s\n' "subjectAltName=IP:$emulator_host" 'extendedKeyUsage=serverAuth' \
+    'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' \
+    'subjectKeyIdentifier=hash' 'authorityKeyIdentifier=keyid,issuer' > "$state/https-extensions"
+  openssl x509 -req -in "$state/https.csr" -CA "$state/ca.pem" -CAkey "$state/ca.key" \
+    -days 1 -extfile "$state/https-extensions" -out "$state/https.pem" >> "$state/tls.log" 2>&1
+  mark fixture_tls_certificate_admission
+  openssl verify -x509_strict -verify_ip "$emulator_host" -CAfile "$state/ca.pem" "$state/https.pem" >> "$state/tls.log" 2>&1
+  unlink "$state/ca.key"
+}
+
+verify_fixture_api() {
   mark fixture_readiness
-  deadline=$((SECONDS + 60))
+  local deadline=$((SECONDS + 60))
   until request --fail -H "Origin: $webview_origin" /health/ready 2>/dev/null; do
     (( SECONDS < deadline ))
     sleep 1
@@ -168,28 +204,12 @@ NGINX
   request --fail -H "Origin: $webview_origin" -H 'Accept: application/json' \
     '/v1/bootstrap?client_platform=android&app_version=0.1.0&app_build=1'
   require_browser_origin "$webview_origin"
+  require_android_bootstrap
+}
+
+require_android_bootstrap() {
   jq -e --arg api "$origin/v1" '.data | .client_platform == "android" and .api_base_url == $api and
     .compatibility.schema_version == 4 and .features.password_login == true' "$state/body" >/dev/null
-
-  mark fixture_apk_trust
-  test ! -e "$res/xml/network_security_config.xml"
-  test ! -e "$res/raw/secpal_smoke_ca.pem"
-  touch "$state/apk-trust-owned"
-  install -d "$res/xml" "$res/raw"
-  install -m 644 "$state/ca.pem" "$res/raw/secpal_smoke_ca.pem"
-  cat > "$res/xml/network_security_config.xml" <<XML
-<?xml version="1.0" encoding="utf-8"?>
-<network-security-config>
-    <base-config cleartextTrafficPermitted="false">
-        <trust-anchors><certificates src="system" /></trust-anchors>
-    </base-config>
-    <domain-config cleartextTrafficPermitted="false">
-        <domain includeSubdomains="false">$emulator_host</domain>
-        <trust-anchors><certificates src="@raw/secpal_smoke_ca" overridePins="false" /></trust-anchors>
-    </domain-config>
-</network-security-config>
-XML
-  printf 'origin=%s\n' "$origin" >> "${GITHUB_OUTPUT:?}"
 }
 
 run_api() {
@@ -232,29 +252,49 @@ assert_tokens() {
 cleanup() {
   stage=fixture_cleanup
   if [[ ! -d "$state" ]]; then return; fi
-  local process pid
+  local process pid container failed=0
   for process in api scheduler; do
     if [[ -f "$state/$process-pid" ]]; then
       pid="$(<"$state/$process-pid")"
-      [[ "$pid" =~ ^[1-9][0-9]+$ ]]
-      kill -- "-$pid" 2>/dev/null || true
+      if [[ "$pid" =~ ^[1-9][0-9]+$ ]]; then
+        kill -- "-$pid" 2>/dev/null || true
+      else
+        failed=1
+      fi
     fi
   done
   for container in "$proxy" "$postgres"; do
     if docker inspect "$container" >/dev/null 2>&1; then
-      docker rm -f "$container" >/dev/null
+      docker rm -f "$container" >/dev/null || failed=1
     fi
   done
   if [[ -f "$state/apk-trust-owned" ]]; then
     rm -f -- "$res/xml/network_security_config.xml" "$res/raw/secpal_smoke_ca.pem" \
-      android/app/build/outputs/apk/debug/app-debug.apk
+      android/app/build/outputs/apk/debug/app-debug.apk || failed=1
   fi
-  rm -r -- "$state"
+  if [[ -f "$state/proxy-image-owned" ]]; then
+    docker image rm "$proxy_image" >/dev/null || failed=1
+  fi
+  local started elapsed=unknown
+  if [[ -f "$state/started" ]]; then
+    started="$(<"$state/started")"
+    if [[ "$started" =~ ^[0-9]{10}$ ]]; then
+      elapsed="$(( $(date -u +%s) - started )) seconds"
+    fi
+  fi
+  rm -r -- "$state" || failed=1
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    printf '\n### Isolated Android API fixture\n\n- API commit %s\n- Synthetic account %s\n- Fixture lifetime %s\n' \
+      "$SECPAL_SMOKE_API_SHA" test@example.com "$elapsed" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  return "$failed"
 }
 
-case "${1:-}" in
-  start) start ;;
-  assert-tokens) assert_tokens "${2:?}" ;;
-  cleanup) cleanup ;;
-  *) exit 2 ;;
-esac
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "${1:-}" in
+    start) start ;;
+    assert-tokens) assert_tokens "${2:?}" ;;
+    cleanup) cleanup ;;
+    *) exit 2 ;;
+  esac
+fi
