@@ -27,6 +27,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 @RunWith(RobolectricTestRunner.class)
@@ -106,6 +110,118 @@ public class AndroidPushRebindCoordinatorTest {
             AndroidPushRebindCoordinator.Status.IDLE,
             publisher.lastStatus
         );
+    }
+
+    @Test
+    public void rebindRevokesAfterAnInFlightRegistrationUpdate() throws Exception {
+        AndroidPushRebindCoordinator coordinator = coordinator();
+
+        AndroidPushRebindCoordinator.Outcome result = runTransitionDuringRegistration(
+            () -> {
+                AndroidPushRebindCoordinator.Outcome staged = coordinator.begin(
+                    TENANT_B,
+                    4,
+                    credential(TENANT_A, AUTHORITY_A)
+                );
+                assertEquals(AndroidPushRebindCoordinator.Outcome.Kind.STAGED, staged.kind());
+                return coordinator.commit(
+                    staged.transaction(),
+                    new NativeAuthHttpClient.CancellationSignal()
+                );
+            }
+        );
+
+        assertEquals(AndroidPushRebindCoordinator.Outcome.Kind.COMMITTED, result.kind());
+        assertEquals(TENANT_B, storage.load().apiOrigin());
+        assertRevokedWithOriginalAuthority(result, tenantAInstallationId);
+    }
+
+    @Test
+    public void logoutRevokesAnInFlightFirstRegistration() throws Exception {
+        storage.clear();
+        String installationId = storage.bindRuntime(TENANT_A, 3).installationId();
+        storage.recordToken(TENANT_A, 3, installationId, TOKEN);
+        assertFalse(storage.load().hasServerRegistration());
+        AndroidPushRebindCoordinator coordinator = coordinator();
+
+        AndroidPushRebindCoordinator.Outcome result = runTransitionDuringRegistration(
+            () -> coordinator.logout(
+                credential(TENANT_A, AUTHORITY_A),
+                new NativeAuthHttpClient.CancellationSignal()
+            )
+        );
+
+        assertEquals(AndroidPushRebindCoordinator.Outcome.Kind.CLEANED, result.kind());
+        assertFalse(storage.load().hasServerRegistration());
+        assertRevokedWithOriginalAuthority(result, installationId);
+    }
+
+    private AndroidPushRebindCoordinator.Outcome runTransitionDuringRegistration(
+        Callable<AndroidPushRebindCoordinator.Outcome> transition
+    ) throws Exception {
+        CountDownLatch putStarted = new CountDownLatch(1);
+        CountDownLatch releasePut = new CountDownLatch(1);
+        registrationTransport.beforeResponse = () -> {
+            putStarted.countDown();
+            try {
+                assertTrue("PUT release timed out", releasePut.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException exception) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(exception);
+            }
+        };
+        FutureTask<AndroidPushRegistrationCoordinator.Outcome> registration = new FutureTask<>(
+            () -> registrationCoordinator().synchronize(
+                TENANT_A,
+                AUTHORITY_A,
+                new NativeAuthHttpClient.CancellationSignal()
+            )
+        );
+        FutureTask<AndroidPushRebindCoordinator.Outcome> transitionResult =
+            new FutureTask<>(transition);
+        Thread registrationThread = new Thread(registration, "push-registration-test");
+        Thread transitionThread = new Thread(transitionResult, "push-transition-test");
+        registrationThread.start();
+        try {
+            assertTrue("PUT did not start", putStarted.await(10, TimeUnit.SECONDS));
+            transitionThread.start();
+            awaitTransitionWhilePutIsInFlight(transitionThread, transitionResult);
+        } finally {
+            releasePut.countDown();
+        }
+        AndroidPushRebindCoordinator.Outcome result = transitionResult.get(10, TimeUnit.SECONDS);
+        assertEquals(
+            AndroidPushRegistrationCoordinator.Outcome.Kind.SUCCESS,
+            registration.get(10, TimeUnit.SECONDS).kind()
+        );
+        return result;
+    }
+
+    private static void awaitTransitionWhilePutIsInFlight(
+        Thread transitionThread,
+        FutureTask<?> transitionResult
+    ) throws InterruptedException {
+        // Establish whether the transition waited or finished with the PUT still held.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!transitionResult.isDone() && System.nanoTime() < deadline) {
+            if (transitionThread.getState() == Thread.State.BLOCKED) {
+                return;
+            }
+            Thread.sleep(1);
+        }
+        assertTrue("Transition neither waited for PUT nor completed", transitionResult.isDone());
+    }
+
+    private void assertRevokedWithOriginalAuthority(
+        AndroidPushRebindCoordinator.Outcome result,
+        String installationId
+    ) {
+        assertEquals(AndroidPushRebindCoordinator.Cleanup.COMPLETED, result.cleanup());
+        assertEquals(1, revocationTransport.calls.size());
+        FakeRevocationTransport.Call revocation = revocationTransport.calls.get(0);
+        assertEquals(TENANT_A, revocation.apiOrigin);
+        assertEquals(AUTHORITY_A, revocation.authority);
+        assertEquals(installationId, revocation.installationId);
     }
 
     @Test
@@ -1815,6 +1931,7 @@ public class AndroidPushRebindCoordinatorTest {
     private static final class FakeRegistrationTransport
         implements AndroidPushRegistrationCoordinator.Transport {
         private final List<Call> calls = new ArrayList<>();
+        private Runnable beforeResponse = () -> { };
 
         @Override
         public Response put(
@@ -1825,6 +1942,7 @@ public class AndroidPushRebindCoordinatorTest {
             NativeAuthHttpClient.CancellationSignal cancellation
         ) {
             calls.add(new Call(apiOrigin, authority));
+            beforeResponse.run();
             return new Response(200, null);
         }
 

@@ -15,6 +15,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 final class AndroidPushIdentityStorage {
     static final String STATE_CIPHERTEXT_KEY = "android_push_state_ciphertext";
@@ -304,6 +305,7 @@ final class AndroidPushIdentityStorage {
     private final TokenCipher cipher;
     private final InstallationIdFactory installationIdFactory;
     private final Clock clock;
+    private final Object registrationTransition = new Object();
 
     AndroidPushIdentityStorage(Context context) {
         this(
@@ -327,6 +329,16 @@ final class AndroidPushIdentityStorage {
         this.cipher = cipher;
         this.installationIdFactory = installationIdFactory;
         this.clock = clock;
+    }
+
+    /**
+     * Coordinates registration and credential transitions for this storage owner.
+     * The separate monitor lets token updates and snapshots proceed during I/O.
+     */
+    <T> T withRegistrationTransition(Supplier<T> operation) {
+        synchronized (registrationTransition) {
+            return operation.get();
+        }
     }
 
     synchronized State bindRuntime(String apiOrigin, int metadataRevision)

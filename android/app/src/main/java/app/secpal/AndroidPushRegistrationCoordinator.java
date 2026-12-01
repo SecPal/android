@@ -304,7 +304,21 @@ final class AndroidPushRegistrationCoordinator {
      * commit replaces and revokes the installation this request would target, so
      * a response arriving afterwards would recreate a superseded server row.</p>
      */
-    synchronized Outcome synchronize(
+    Outcome synchronize(
+        String authorityApiOrigin,
+        String registrationAuthority,
+        NativeAuthHttpClient.CancellationSignal cancellation
+    ) {
+        return storage.withRegistrationTransition(
+            () -> synchronizeRegistration(
+                authorityApiOrigin,
+                registrationAuthority,
+                cancellation
+            )
+        );
+    }
+
+    private Outcome synchronizeRegistration(
         String authorityApiOrigin,
         String registrationAuthority,
         NativeAuthHttpClient.CancellationSignal cancellation
