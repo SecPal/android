@@ -1654,11 +1654,12 @@ public class SecPalNativeAuthPlugin extends Plugin {
             return;
         }
         try {
-            if (pending.candidate() == null) {
-                restoreUnchangedMembership(requestId, pending, cancellation);
-            } else if (confirmMembershipRotation(requestId, pending, cancellation) != null) {
-                // A recovered adoption can change the membership while no selection
-                // promise is alive. Rebuild the packaged view from the live context.
+            boolean recovered = pending.candidate() == null
+                ? restoreUnchangedMembership(requestId, pending, cancellation)
+                : confirmMembershipRotation(requestId, pending, cancellation) != null;
+            if (recovered) {
+                // No selection callback survived the interruption. Rebuild the
+                // packaged view from the freshly authenticated context.
                 var bridge = getBridge();
                 if (bridge != null && bridge.getWebView() != null) {
                     var view = bridge.getWebView();
@@ -1673,12 +1674,12 @@ public class SecPalNativeAuthPlugin extends Plugin {
         }
     }
 
-    private void restoreUnchangedMembership(String requestId, KeystoreTokenStorage.PendingMembershipRotation pending,
+    private boolean restoreUnchangedMembership(String requestId, KeystoreTokenStorage.PendingMembershipRotation pending,
         NativeAuthHttpClient.CancellationSignal cancellation)
         throws IOException, JSONException, NativeAuthHttpException, TokenStorageException {
         httpClient.cancelMembership(pending.origin(), pending.token(), pending.revision(), cancellation);
         httpClient.getMembershipContext(pending.origin(), pending.token(), cancellation);
-        taskExecutor.completeAuthenticatedMutation(requestId, () -> {
+        return taskExecutor.completeAuthenticatedMutation(requestId, () -> {
             if (!Objects.equals(apiBaseUrl, pending.origin())) {
                 throw new TokenStorageException("Android membership origin changed", null);
             }

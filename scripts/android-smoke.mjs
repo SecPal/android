@@ -765,6 +765,9 @@ async function runAction(action, options) {
     case "membership-first":
     case "membership-switch":
     case "membership-denied":
+    case "membership-interrupt-first":
+    case "membership-interrupt-second":
+    case "membership-restart-first":
     case "membership-restart": {
       const fixture = JSON.parse(
         readFileSync(
@@ -772,14 +775,30 @@ async function runAction(action, options) {
           "utf8"
         )
       );
-      const expected =
-        action === "membership-first" ? fixture.first : fixture.second;
+      const firstMembership = [
+        "membership-first",
+        "membership-interrupt-first",
+        "membership-restart-first",
+      ].includes(action);
+      const expected = firstMembership ? fixture.first : fixture.second;
       const markMembershipStage = (stage) => {
         if (process.env.SMOKE_STEP_FILE) {
           writeFileSync(process.env.SMOKE_STEP_FILE, `${action}-${stage}\n`);
         }
       };
-      if (action === "membership-restart") {
+      if (action.startsWith("membership-interrupt-")) {
+        await evaluateInWebView(
+          `(() => {
+            const bridge = globalThis.SecPalNativeAuthBridge;
+            if (!bridge) throw new Error("Missing native membership bridge.");
+            void bridge.selectMembership(${JSON.stringify(expected.membership)}).catch(() => {});
+            return true;
+          })()`,
+          options
+        );
+        return {};
+      }
+      if (action.startsWith("membership-restart")) {
         markMembershipStage("await-restored-application");
         await waitForState(
           "restored runtime and native session",

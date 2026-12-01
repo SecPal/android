@@ -377,6 +377,8 @@ describe("Android smoke workflow", () => {
       "run_action protected-profile",
       "run_action lifecycle",
       "run_action membership-first",
+      'run_action "membership-interrupt-$target"',
+      'run_action "$restored"',
       "run_action membership-switch",
       "run_action membership-denied",
       "run_action membership-restart",
@@ -406,6 +408,19 @@ describe("Android smoke workflow", () => {
     expect(
       workflowSource.match(/shell am force-stop app\.secpal/g)
     ).toHaveLength(1);
+    expect(
+      journey
+        ?.match(/^\s*interrupt_adoption \S+ \S+ \S+ \S+$/gm)
+        ?.map((line) => line.trim())
+    ).toEqual([
+      "interrupt_adoption prepare second membership-restart-first unchanged",
+      "interrupt_adoption before-confirm second membership-restart replaced",
+      "interrupt_adoption confirm first membership-restart-first replaced",
+    ]);
+    expect(journey).toMatch(/adoption-fault await "\$phase"\n\s+mark_step/);
+    expect(journey).toMatch(
+      /restart_app "\$phase"\n\s+run_action "\$restored"/
+    );
     expect(workflowSource).toContain("shell input keyevent KEYCODE_HOME");
   });
 

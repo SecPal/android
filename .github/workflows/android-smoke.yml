@@ -335,6 +335,9 @@ jobs:
           } 3>/dev/null
           restart_app() {
             adb_command shell am force-stop app.secpal
+            if (($#)); then
+              bash ./scripts/android-smoke-fixture.bash adoption-fault clear "$1"
+            fi
             adb_command shell am start -W -n app.secpal/.MainActivity
             reconnect_webview
           }
@@ -370,6 +373,24 @@ jobs:
           bash ./scripts/android-smoke-fixture.bash assert-credential initial
           run_action membership-first
           bash ./scripts/android-smoke-fixture.bash assert-credential replaced
+
+          interrupt_adoption() {
+            local phase="$1" target="$2" restored="$3" credential="$4"
+            bash ./scripts/android-smoke-fixture.bash adoption-fault arm "$phase"
+            run_action "membership-interrupt-$target"
+            bash ./scripts/android-smoke-fixture.bash adoption-fault await "$phase"
+            mark_step "membership-interrupt-$phase-force-stop"
+            restart_app "$phase"
+            run_action "$restored"
+            bash ./scripts/android-smoke-fixture.bash assert-tokens 1
+            bash ./scripts/android-smoke-fixture.bash assert-credential "$credential"
+            bash ./scripts/android-smoke-fixture.bash assert-adoptions-settled
+          }
+
+          interrupt_adoption prepare second membership-restart-first unchanged
+          interrupt_adoption before-confirm second membership-restart replaced
+          interrupt_adoption confirm first membership-restart-first replaced
+
           run_action membership-switch
           bash ./scripts/android-smoke-fixture.bash assert-credential replaced
           run_action membership-denied

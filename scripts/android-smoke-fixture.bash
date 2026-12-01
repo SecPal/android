@@ -148,11 +148,13 @@ RUN apk add --no-cache --upgrade 'libcrypto3>=3.5.10-r0' 'libssl3>=3.5.10-r0'
 DOCKERFILE
   touch "$state/proxy-image-owned"
   mark fixture_tls_proxy
+  mkdir -m 755 "$state/faults"
   cat > "$state/nginx.conf" <<NGINX
 pid /tmp/nginx.pid;
 error_log stderr crit;
 events {}
 http {
+    log_format confirmation_status '\$status';
     access_log off;
     server {
         listen 127.0.0.1:$https_port ssl;
@@ -160,10 +162,20 @@ http {
         ssl_certificate /fixture/https.pem;
         ssl_certificate_key /fixture/https.key;
         ssl_protocols TLSv1.2 TLSv1.3;
+        proxy_set_header Host \$http_host;
+        proxy_set_header X-Forwarded-Proto https;
         location / {
             proxy_pass http://127.0.0.1:$api_port;
-            proxy_set_header Host \$http_host;
-            proxy_set_header X-Forwarded-Proto https;
+        }
+        location = /v1/auth/token/membership-context {
+            if (-f /fixture/faults/prepare) { set \$limit_rate 1; }
+            proxy_pass http://127.0.0.1:$api_port;
+        }
+        location ~ ^/v1/auth/token/membership-context/adoptions/[0-9a-f-]+/confirm\$ {
+            access_log /dev/stdout confirmation_status;
+            if (-f /fixture/faults/before-confirm) { return 503; }
+            if (-f /fixture/faults/confirm) { set \$limit_rate 1; }
+            proxy_pass http://127.0.0.1:$api_port;
         }
     }
 }
@@ -171,6 +183,7 @@ NGINX
   docker run --detach --rm --name "$proxy" --network host --entrypoint nginx \
     -v "$state/nginx.conf:/fixture/nginx.conf:ro" -v "$state/https.pem:/fixture/https.pem:ro" \
     -v "$state/https.key:/fixture/https.key:ro" \
+    -v "$state/faults:/fixture/faults:ro" \
     "$proxy_image" \
     -c /fixture/nginx.conf -g 'daemon off;' >/dev/null
 
@@ -309,6 +322,59 @@ assert_credential() {
   printf '%s\n' "$current" > "$state/credential-id"
 }
 
+adoption_fault() {
+  local operation="$1" phase="$2"
+  case "$phase" in prepare|before-confirm|confirm) ;; *) return 2 ;; esac
+  mark "fixture_adoption_${phase}_${operation}"
+  local marker="$state/faults/$phase"
+  case "$operation" in
+    arm)
+      test ! -e "$marker"
+      touch "$marker"
+      ;;
+    clear)
+      rm -- "$marker"
+      ;;
+    await)
+      local previous
+      previous="$(<"$state/credential-id")"
+      [[ "$previous" =~ ^[1-9][0-9]*$ ]]
+      local query
+      case "$phase" in
+        prepare|before-confirm)
+          query="SELECT count(*) FROM native_credential_adoptions WHERE credential_id = $previous AND candidate_id IS NOT NULL"
+          ;;
+        confirm)
+          query="SELECT count(*) FROM native_credential_adoptions WHERE credential_id <> $previous AND confirmed_revision IS NOT NULL"
+          ;;
+      esac
+      local deadline=$((SECONDS + 30))
+      until [[ "$(docker exec "$postgres" psql -X -At -v ON_ERROR_STOP=1 \
+        -U secpal_smoke -d secpal_android_smoke -c "$query")" == 1 ]]; do
+        (( SECONDS < deadline ))
+        sleep 0.2
+      done
+      if [[ "$phase" == before-confirm ]]; then
+        local status_log
+        until status_log="$(docker logs "$proxy" 2>/dev/null)" && grep -Fxq 503 <<< "$status_log"; do
+          (( SECONDS < deadline ))
+          sleep 0.2
+        done
+      fi
+      ;;
+    *) return 2 ;;
+  esac
+}
+
+assert_adoptions_settled() {
+  mark fixture_adoption_settled
+  local count
+  count="$(docker exec "$postgres" psql -X -At -v ON_ERROR_STOP=1 -U secpal_smoke -d secpal_android_smoke \
+    -c 'SELECT count(*) FROM native_credential_adoptions WHERE candidate_id IS NOT NULL')"
+  test "$count" = 0
+}
+
+
 cleanup() {
   stage=fixture_cleanup
   if [[ ! -d "$state" ]]; then return; fi
@@ -355,6 +421,8 @@ if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
     start) start ;;
     assert-tokens) assert_tokens "${2:?}" ;;
     assert-credential) assert_credential "${2:?}" ;;
+    adoption-fault) adoption_fault "${2:?}" "${3:?}" ;;
+    assert-adoptions-settled) assert_adoptions_settled ;;
     cleanup) cleanup ;;
     *) exit 2 ;;
   esac
