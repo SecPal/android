@@ -688,9 +688,9 @@ public class AndroidPushRuntimeManagerTest {
         private Exception lastFailure;
 
         @Override
-        public void onTokenReceived(String appName, String token) {
+        public void onTokenReceived(String appName, AndroidPushRuntimeManager.TokenReceipt receipt) {
             lastReceivedAppName = appName;
-            lastReceivedToken = token;
+            lastReceivedToken = receipt.token();
         }
 
         @Override

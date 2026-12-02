@@ -21,8 +21,11 @@ import java.security.NoSuchAlgorithmException;
  * Synchronizes one runtime-bound native FCM identity with its server installation.
  *
  * <p>This coordinator deliberately owns no revocation, runtime-rebind, logout, or
- * authentication-session transitions. Its publisher receives only abstract state;
- * registration identity and request data remain inside native collaborators.</p>
+ * authentication-session transitions. It only refuses to act on them: a caller
+ * authority is used exclusively against the origin that issued it, and any
+ * staged rebind suspends synchronization until its owning transaction is
+ * terminal. Its publisher receives only abstract state; registration identity
+ * and request data remain inside native collaborators.</p>
  */
 final class AndroidPushRegistrationCoordinator {
     enum LifecycleEvent {
@@ -87,6 +90,7 @@ final class AndroidPushRegistrationCoordinator {
             SUCCESS(Status.SYNCHRONIZED),
             AUTHENTICATION_REJECTED(Status.AUTHENTICATION_REJECTED),
             RECONFIGURATION_REQUIRED(Status.RECONFIGURATION_REQUIRED),
+            TOKEN_ROTATION_REQUIRED(Status.RETRY_PENDING),
             RETRYABLE_FAILURE(Status.RETRY_PENDING),
             CANCELLED(Status.CANCELLED);
 
@@ -289,21 +293,100 @@ final class AndroidPushRegistrationCoordinator {
         this.statusPublisher = statusPublisher;
     }
 
-    synchronized Outcome synchronize(
+    /**
+     * Synchronizes the bound identity with the origin that issued
+     * {@code registrationAuthority}.
+     *
+     * <p>{@code authorityApiOrigin} is the origin the caller authenticated
+     * against. The authority is only ever sent there, so a credential can never
+     * reach the origin of a superseded or not yet committed binding. Any staged
+     * rebind additionally suspends synchronization until its owning transaction
+     * reaches a terminal state, including a rebind that keeps the origin: the
+     * commit replaces and revokes the installation this request would target, so
+     * a response arriving afterwards would recreate a superseded server row.</p>
+     */
+    Outcome synchronize(
+        String authorityApiOrigin,
+        String registrationAuthority,
+        NativeAuthHttpClient.CancellationSignal cancellation
+    ) {
+        return storage.withRegistrationTransition(
+            () -> synchronizeRegistration(
+                authorityApiOrigin,
+                registrationAuthority,
+                cancellation
+            )
+        );
+    }
+
+    Outcome receiveToken(
+        String origin,
+        int revision,
+        String authority,
+        AndroidPushRuntimeManager.TokenReceipt receipt,
+        NativeAuthHttpClient.CancellationSignal cancellation
+    ) {
+        return storage.withRegistrationTransition(() -> {
+            try {
+                if (!receipt.isCurrent() || cancellation.isCancelled()) {
+                    return publish(Outcome.of(Outcome.Kind.CANCELLED));
+                }
+                AndroidPushIdentityStorage.Snapshot snapshot = storage.snapshot();
+                AndroidPushIdentityStorage.State state = snapshot.state();
+                if (storage.hasLocalRebind() || (state != null
+                    && (state.hasPendingRebind() || state.hasPendingRevocation()))) {
+                    return publish(Outcome.of(Outcome.Kind.RETRYABLE_FAILURE));
+                }
+                if (state == null || !state.apiOrigin().equals(origin) || state.metadataRevision() != revision) {
+                    // This callback has no authority for a previous binding. The
+                    // native runtime transition retains it before changing origin.
+                    state = storage.bindRuntime(origin, revision, null, snapshot);
+                    snapshot = storage.snapshot();
+                }
+                if (snapshot.tokenRotationRequired() && !receipt.rotated()) {
+                    return publish(Outcome.of(Outcome.Kind.TOKEN_ROTATION_REQUIRED));
+                }
+                if (!receipt.isCurrent() || cancellation.isCancelled()) {
+                    return publish(Outcome.of(Outcome.Kind.CANCELLED));
+                }
+                storage.recordToken(origin, revision, state.installationId(), receipt.token());
+                return synchronizeRegistration(origin, authority, cancellation);
+            } catch (TokenStorageException | RuntimeException exception) {
+                return publish(Outcome.of(Outcome.Kind.RETRYABLE_FAILURE));
+            }
+        });
+    }
+
+    private Outcome synchronizeRegistration(
+        String authorityApiOrigin,
         String registrationAuthority,
         NativeAuthHttpClient.CancellationSignal cancellation
     ) {
         AndroidPushIdentityStorage.Snapshot attempt = null;
         AndroidPushIdentityStorage.State candidate = null;
+        String fingerprint = null;
+        String credentialFingerprint = null;
+        String authority = normalizeAuthority(registrationAuthority);
         try {
             cancellation.throwIfCancelled();
-            String authority = normalizeAuthority(registrationAuthority);
             if (authority == null) {
                 return publish(Outcome.of(Outcome.Kind.AUTHENTICATION_REJECTED));
+            }
+            if (storage.hasLocalRebind()) {
+                return publish(Outcome.of(Outcome.Kind.RETRYABLE_FAILURE));
             }
             attempt = storage.snapshot();
             candidate = attempt.state();
             if (attempt.tokenRotationRequired()) {
+                return publish(Outcome.of(Outcome.Kind.RETRYABLE_FAILURE));
+            }
+            if (candidate != null
+                && (!candidate.apiOrigin().equals(
+                        AndroidPushIdentityStorage.normalizeApiOrigin(
+                            authorityApiOrigin
+                        )
+                    )
+                    || candidate.hasPendingRebind())) {
                 return publish(Outcome.of(Outcome.Kind.RETRYABLE_FAILURE));
             }
             if (candidate == null || candidate.token() == null) {
@@ -317,11 +400,11 @@ final class AndroidPushRegistrationCoordinator {
                 candidate,
                 LifecycleEvent.REGISTERED
             );
-            String fingerprint = registrationFingerprint(
+            fingerprint = registrationFingerprint(
                 candidate,
                 fingerprintPayload
             );
-            String credentialFingerprint = credentialFingerprint(
+            credentialFingerprint = credentialFingerprint(
                 candidate.token()
             );
             if (!candidate.needsRegistration(fingerprint)) {
@@ -343,14 +426,14 @@ final class AndroidPushRegistrationCoordinator {
                 requestPayload,
                 cancellation
             );
-            cancellation.throwIfCancelled();
-
             if (response.statusCode() == 200 || response.statusCode() == 201) {
                 AndroidPushIdentityStorage.State registered = storage.markRegistered(
                     attempt,
                     fingerprint,
-                    credentialFingerprint
+                    credentialFingerprint,
+                    authority
                 );
+                cancellation.throwIfCancelled();
                 if (registered == null) {
                     return publish(Outcome.of(Outcome.Kind.RETRYABLE_FAILURE));
                 }
@@ -371,7 +454,8 @@ final class AndroidPushRegistrationCoordinator {
                 }
                 return publish(Outcome.success(lifecycleEvent));
             }
-            if (response.statusCode() == 401 || response.statusCode() == 403) {
+            cancellation.throwIfCancelled();
+            if (response.statusCode() == 401) {
                 return publishForCurrentAttempt(
                     attempt,
                     Outcome.of(Outcome.Kind.AUTHENTICATION_REJECTED)
@@ -392,6 +476,15 @@ final class AndroidPushRegistrationCoordinator {
                 Outcome.of(Outcome.Kind.RETRYABLE_FAILURE)
             );
         } catch (NativeAuthHttpClient.NativeAuthCancelledException exception) {
+            if (fingerprint != null && (exception.getResponseStatusCode() == 200
+                || exception.getResponseStatusCode() == 201)) {
+                try {
+                    // A late cancellation does not erase the server's positive receipt.
+                    storage.markRegistered(attempt, fingerprint, credentialFingerprint, authority);
+                } catch (TokenStorageException storageFailure) {
+                    return publish(Outcome.of(Outcome.Kind.RETRYABLE_FAILURE));
+                }
+            }
             if ("REQUEST_TIMEOUT".equals(exception.getReasonCode())) {
                 return publishForCurrentAttempt(
                     attempt,
@@ -400,8 +493,7 @@ final class AndroidPushRegistrationCoordinator {
             }
             return publish(Outcome.of(Outcome.Kind.CANCELLED));
         } catch (NativeAuthHttpException exception) {
-            if (exception.getStatusCode() == 401
-                || exception.getStatusCode() == 403) {
+            if (exception.getStatusCode() == 401) {
                 return publishForCurrentAttempt(
                     attempt,
                     Outcome.of(Outcome.Kind.AUTHENTICATION_REJECTED)
@@ -496,7 +588,7 @@ final class AndroidPushRegistrationCoordinator {
         return sha256(token);
     }
 
-    private static String sha256(String material) {
+    static String sha256(String material) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(
                 material.getBytes(StandardCharsets.UTF_8)

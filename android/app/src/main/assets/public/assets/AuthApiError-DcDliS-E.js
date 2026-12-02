@@ -1,0 +1,1 @@
+var e=class extends Error{errors;status;code;retryAfterSeconds;constructor(e,t,n,r,i){super(e),this.name=`AuthApiError`,this.errors=t,this.status=n,this.code=r,this.retryAfterSeconds=i}};export{e as t};

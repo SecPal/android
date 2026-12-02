@@ -42,7 +42,7 @@ permissions:
 jobs:
   auto-merge:
     # yamllint disable-line rule:line-length
-    uses: SecPal/.github/.github/workflows/reusable-dependabot-auto-merge.yml@ddfc0fcee8592eb4523f633e23daa7d329f77c6c # v1.1.5
+    uses: SecPal/.github/.github/workflows/reusable-dependabot-auto-merge.yml@918e6a85dc5472b8722bd8918b11175e6cebd447 # v1.1.8
     with:
       allowed-ecosystems: "github_actions,npm_and_yarn,pre_commit,gradle,bundler"
       pre-commit-path: ".pre-commit-config.yaml"

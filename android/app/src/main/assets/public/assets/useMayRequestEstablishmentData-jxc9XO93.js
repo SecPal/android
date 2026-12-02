@@ -1,1 +1,0 @@
-import{nr as e}from"./index-C--tVnJc.js";import{n as t}from"./useUserCapabilities-CXDTHHnJ.js";function n(){let{organization:n}=t();return n||e().kind===`native-bridge`}export{n as t};

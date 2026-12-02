@@ -4,8 +4,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -42,11 +41,34 @@ type SmokeWorkflow = {
     workflow_dispatch: Record<string, unknown>;
   };
   concurrency: Record<string, unknown>;
-  jobs: { smoke: SmokeJob; "pull-request"?: SmokeJob };
+  jobs: {
+    smoke: SmokeJob;
+    "membership-candidate"?: SmokeJob;
+    "pull-request"?: SmokeJob;
+  };
 };
 const workflow = parse(workflowSource) as SmokeWorkflow;
 
 describe("Android smoke workflow", () => {
+  it("reuses the authenticated fixture for explicitly dispatched signed candidates outside the protected environment", () => {
+    const candidate = workflow.jobs["membership-candidate"];
+    expect(candidate?.environment).toBeUndefined();
+    expect(candidate?.if).toContain("github.event_name == 'workflow_dispatch'");
+    expect(candidate?.if).toContain(
+      "startsWith(github.ref, 'refs/heads/issue/')"
+    );
+    expect(candidate?.if).toContain("inputs.candidate_sha == github.sha");
+    expect(candidate?.steps).toBe(workflow.jobs.smoke.steps);
+    expect(JSON.stringify(candidate)).not.toMatch(
+      /secrets\.|android-smoke-main/
+    );
+    const provenance = candidate?.steps.find(
+      (step) => step.name === "Verify signed candidate source"
+    );
+    expect(provenance?.if).toBe("github.job == 'membership-candidate'");
+    expect(provenance?.run).toContain(".commit.verification.verified");
+  });
+
   it("uses an isolated credential-free runner for every applicable pull request", () => {
     const pullRequest = workflow.jobs["pull-request"];
     expect(pullRequest?.if).toBe("github.event_name == 'pull_request'");
@@ -151,79 +173,39 @@ describe("Android smoke workflow", () => {
     expect(workflow.concurrency["cancel-in-progress"]).toBe(true);
   });
 
-  it("requires a configured dedicated test origin before starting the trusted emulator", () => {
-    const steps = workflow.jobs.smoke.steps;
-    const target = steps.find((step) => step.id === "test-target");
+  it("provisions a pinned real API fixture before starting the trusted emulator", () => {
+    const { smoke } = workflow.jobs;
+    const steps = smoke.steps;
+    const api = steps.find((step) => step.name === "Checkout pinned smoke API");
+    const start = steps.findIndex((step) => step.id === "test-target");
+    const build = steps.findIndex(
+      (step) => step.name === "Build debug APK from pinned frontend"
+    );
     const journey = steps.find(
       (step) => step.name === "Run Android smoke journey"
     );
-    expect(target?.env?.SECPAL_RUNTIME_URL).toBe(
-      "${{ vars.ANDROID_SMOKE_API_ORIGIN }}"
+    const cleanup = steps.find(
+      (step) => step.name === "Cleanup API smoke fixture"
     );
+
+    expect(smoke.env.SECPAL_SMOKE_API_SHA).toMatch(/^[a-f0-9]{40}$/);
+    expect(api?.with).toMatchObject({
+      repository: "SecPal/api",
+      ref: "${{ env.SECPAL_SMOKE_API_SHA }}",
+      "persist-credentials": false,
+    });
+    expect(start).toBeGreaterThan(steps.indexOf(api!));
+    expect(start).toBeLessThan(build);
+    expect(steps[start]?.run).toContain("android-smoke-fixture.bash start");
     expect(journey?.env?.SECPAL_RUNTIME_URL).toBe(
       "${{ steps.test-target.outputs.origin }}"
     );
-    const targetIndex = steps.findIndex((step) => step.id === "test-target");
-    expect(targetIndex).toBeGreaterThan(-1);
-    expect(targetIndex).toBeLessThan(
-      steps.findIndex((step) => step.name === "Start API-35 emulator")
+    expect(cleanup?.if).toBe("always()");
+    expect(cleanup?.run).toContain("android-smoke-fixture.bash cleanup");
+    expect(JSON.stringify(workflow.jobs["pull-request"])).not.toContain(
+      "android-smoke-fixture.bash"
     );
-    expect(target?.run).toContain('"${SECPAL_RUNTIME_URL}/health/ready"');
-    expect(target?.run).toContain("jq -e '.status == \"ready\"'");
-    expect(target?.run).toContain('webview_origin="https://app.secpal.dev"');
-    expect(target?.run).toContain('"Origin: ${webview_origin}"');
-    expect(target?.run).toContain("/^access-control-allow-origin:/");
-
-    for (const origin of [
-      "",
-      "https://api.secpal.dev",
-      "http://api.cx33.secpal.dev",
-      "https://api.cx33.secpal.dev/other",
-    ]) {
-      const result = spawnSync("bash", ["-c", target?.run ?? ""], {
-        env: { ...process.env, SECPAL_RUNTIME_URL: origin },
-        encoding: "utf8",
-        timeout: 1_000,
-      });
-      expect(result.status, origin).toBe(1);
-      expect(result.stdout).toContain("ANDROID_SMOKE_API_ORIGIN");
-    }
-
-    const temp = mkdtempSync(resolve(tmpdir(), "android-smoke-readiness-"));
-    try {
-      const readiness = `
-        curl() {
-          printf '%s\n' "$TEST_RESPONSE_HEADER" > "$RUNNER_TEMP/secpal-api-ready.headers"
-          printf '%s' 200
-        }
-        jq() { return 0; }
-        ${target?.run ?? ""}
-      `;
-      for (const [header, status] of [
-        ["", 1],
-        ["Access-Control-Allow-Origin: https://app.cx33.secpal.dev", 1],
-        ["access-control-allow-origin: https://app.secpal.dev\r", 0],
-      ] as const) {
-        const result = spawnSync("bash", ["-c", readiness], {
-          env: {
-            ...process.env,
-            GITHUB_OUTPUT: resolve(temp, "output"),
-            RUNNER_TEMP: temp,
-            SECPAL_RUNTIME_URL: "https://api.cx33.secpal.dev",
-            SMOKE_STEP_FILE: resolve(temp, "step"),
-            TEST_RESPONSE_HEADER: header,
-          },
-          encoding: "utf8",
-          timeout: 1_000,
-        });
-        expect(result.status, result.stdout + result.stderr).toBe(status);
-      }
-      expect(readFileSync(resolve(temp, "output"), "utf8")).toBe(
-        "origin=https://api.cx33.secpal.dev\n"
-      );
-    } finally {
-      rmSync(temp, { recursive: true, force: true });
-    }
+    expect(workflowSource).not.toContain("ANDROID_SMOKE_API_ORIGIN");
   });
 
   it("builds Android against the validated pinned frontend revision", () => {
@@ -363,34 +345,29 @@ describe("Android smoke workflow", () => {
     expect(emulatorHelperSource).toContain("-no-snapshot");
   });
 
-  it("uses the public development fixture only for trusted login and masks its password", () => {
+  it("uses the disposable synthetic password only for trusted login", () => {
     expect(workflowSource).not.toMatch(/secrets\.|android-ci@example\.com/);
     expect(workflowSource).not.toMatch(/^\s+SECPAL_TEST_PASSWORD:/m);
     const journey = workflow.jobs.smoke.steps.find(
       (step) => step.name === "Run Android smoke journey"
     );
-    const loadFixture = journey?.run
-      ?.split("\n")
-      .find((line) => line.trimStart().startsWith("fixture_password="));
-    expect(loadFixture).toContain(
-      "process.stdout.write(developmentFixturePassword)"
+    expect(journey?.run).toContain(
+      'fixture_password="$(<"$SECPAL_SMOKE_STATE/account-password")"'
     );
-    const fixture = spawnSync(
-      "bash",
-      ["-ec", `${loadFixture}\nprintf '%s' "$fixture_password"`],
-      { cwd: repoRoot, encoding: "utf8" }
-    );
-    expect(fixture.status).toBe(0);
-    expect(fixture.stdout).toBe("password");
-    expect(fixture.stderr).toBe("");
     expect(journey?.run).toContain('echo "::add-mask::$fixture_password"');
     expect(journey?.run).toContain(
       'SECPAL_TEST_PASSWORD="$fixture_password" run_action login\n'
     );
+    expect(journey?.run).toContain(
+      "android-smoke-fixture.bash assert-tokens 1"
+    );
+    expect(journey?.run).toContain(
+      "android-smoke-fixture.bash assert-tokens 0"
+    );
     expect(journey?.run).not.toContain("$GITHUB_ENV");
   });
 
-  it("executes the complete persistence, lifecycle, logout, and instance-switch journey", () => {
+  it("executes the complete membership, persistence, lifecycle, logout, and instance-switch journey", () => {
     const expectedActions = [
       "run_action network-ready",
       "run_action initial",
@@ -399,6 +376,12 @@ describe("Android smoke workflow", () => {
       "run_action login",
       "run_action protected-profile",
       "run_action lifecycle",
+      "run_action membership-first",
+      'run_action "membership-interrupt-$target"',
+      'run_action "$restored"',
+      "run_action membership-switch",
+      "run_action membership-denied",
+      "run_action membership-restart",
       "run_action logout",
       "run_action logout-persisted",
       "run_action switch-instance",
@@ -415,9 +398,29 @@ describe("Android smoke workflow", () => {
       .filter((line) => line.startsWith("run_action "));
 
     expect(actualActions).toEqual(expectedActions);
+    expect(journey?.match(/assert-credential \w+/g)).toEqual([
+      "assert-credential initial",
+      "assert-credential replaced",
+      "assert-credential replaced",
+      "assert-credential unchanged",
+      "assert-credential unchanged",
+    ]);
     expect(
       workflowSource.match(/shell am force-stop app\.secpal/g)
     ).toHaveLength(1);
+    expect(
+      journey
+        ?.match(/^\s*interrupt_adoption \S+ \S+ \S+ \S+$/gm)
+        ?.map((line) => line.trim())
+    ).toEqual([
+      "interrupt_adoption prepare second membership-restart-first unchanged",
+      "interrupt_adoption before-confirm second membership-restart replaced",
+      "interrupt_adoption confirm first membership-restart-first replaced",
+    ]);
+    expect(journey).toMatch(/adoption-fault await "\$phase"\n\s+mark_step/);
+    expect(journey).toMatch(
+      /restart_app "\$phase"\n\s+run_action "\$restored"/
+    );
     expect(workflowSource).toContain("shell input keyevent KEYCODE_HOME");
   });
 

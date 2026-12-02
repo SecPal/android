@@ -747,6 +747,20 @@ describe("native auth bridge bootstrap injection", () => {
       }),
       logout: vi.fn().mockResolvedValue(undefined),
       getCurrentUser: vi.fn().mockResolvedValue({ id: 7 }),
+      getMembershipContext: vi.fn().mockResolvedValue({
+        preference: "ask",
+        memberships: [],
+      }),
+      selectMembership: vi.fn().mockResolvedValue({
+        preference: "ask",
+        memberships: [],
+      }),
+      getMembershipUiAuthorization: vi
+        .fn()
+        .mockResolvedValue({ authorization: null }),
+      getMembershipResourceUiAuthorization: vi
+        .fn()
+        .mockResolvedValue({ authorization: null }),
       isNetworkAvailable: vi.fn().mockResolvedValue({ available: true }),
       isVaultDeviceBoundWrapperAvailable: vi
         .fn()
@@ -801,6 +815,14 @@ describe("native auth bridge bootstrap injection", () => {
 
     const bridge = sandbox.SecPalNativeAuthBridge as {
       login(credentials: { email: string; password: string }): Promise<unknown>;
+      logout(): Promise<void>;
+      getMembershipContext(): Promise<unknown>;
+      selectMembership(membershipId: string): Promise<unknown>;
+      getMembershipUiAuthorization(): Promise<unknown>;
+      getMembershipResourceUiAuthorization(
+        resourceKind: string,
+        resourceId: string
+      ): Promise<unknown>;
       setRuntimeBootstrap(bootstrap: Record<string, unknown>): Promise<string>;
       loginWithPasskey?(): Promise<unknown>;
       getPasskeyCapabilities?(): Promise<{
@@ -827,6 +849,10 @@ describe("native auth bridge bootstrap injection", () => {
       })
     );
     await bridge.login({ email: "worker@secpal.dev", password: "password123" });
+    await expect(bridge.getMembershipContext()).resolves.toEqual({
+      preference: "ask",
+      memberships: [],
+    });
     await expect(bridge.getPasskeyCapabilities?.()).resolves.toEqual({
       passkeysAvailable: true,
     });
@@ -888,6 +914,64 @@ describe("native auth bridge bootstrap injection", () => {
     });
     await expect(response.text()).resolves.toBe('{"ok":true}');
     expect(browserFetch).not.toHaveBeenCalled();
+
+    const membershipId = "0193c0c4-9c00-7000-8000-000000000001";
+    await bridge.selectMembership(membershipId);
+    expect(plugin.selectMembership).toHaveBeenCalledWith({ membershipId });
+    const selected = { preference: "ask", memberships: [] };
+    const competingId = "0193c0c4-9c00-7000-8000-000000000002";
+    let finishSelection!: (value: typeof selected) => void;
+    plugin.selectMembership.mockImplementation(({ membershipId: requested }) =>
+      requested === competingId
+        ? Promise.reject(
+            Object.assign(new Error("Busy"), { code: "NATIVE_AUTH_BUSY" })
+          )
+        : new Promise((resolve) => {
+            finishSelection = resolve;
+          })
+    );
+    const firstSelection = expect(
+      bridge.selectMembership(membershipId)
+    ).resolves.toEqual(selected);
+    await vi.waitFor(() =>
+      expect(plugin.selectMembership).toHaveBeenCalledTimes(2)
+    );
+    await expect(bridge.selectMembership(competingId)).rejects.toMatchObject({
+      code: "NATIVE_AUTH_BUSY",
+    });
+    finishSelection(selected);
+    await firstSelection;
+    expect(plugin.selectMembership).toHaveBeenCalledTimes(2);
+    await expect(bridge.getMembershipUiAuthorization()).resolves.toEqual({
+      authorization: null,
+    });
+    await expect(
+      bridge.getMembershipResourceUiAuthorization("customer", membershipId)
+    ).resolves.toEqual({
+      authorization: null,
+    });
+    expect(plugin.getMembershipResourceUiAuthorization).toHaveBeenCalledWith({
+      resourceKind: "customer",
+      resourceId: membershipId,
+    });
+    const membership = { preference: "ask", memberships: [] };
+    let finishRead!: (value: typeof membership) => void;
+    plugin.getMembershipContext.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishRead = resolve;
+        })
+    );
+    const olderContext = bridge.getMembershipContext();
+    const stale = expect(olderContext).rejects.toMatchObject({
+      code: "SESSION_INVALIDATED",
+    });
+    await vi.waitFor(() =>
+      expect(plugin.getMembershipContext).toHaveBeenCalledTimes(2)
+    );
+    await bridge.logout();
+    finishRead(membership);
+    await stale;
   });
 
   it("keeps the optional vault wrapper methods off the injected bridge when the native plugin does not support them", async () => {
@@ -1716,6 +1800,36 @@ describe("native auth bridge bootstrap injection", () => {
     expect(browserFetch).not.toHaveBeenCalled();
     foregroundAbort.abort();
     await Promise.allSettled([activeFetch, queuedFetch, foregroundFetch]);
+  });
+
+  it("clears native authority and notifies the frontend on retained authentication rejection", async () => {
+    const dispatchEvent = vi.fn();
+    const { browserFetch, listeners, plugin, sandbox } =
+      await createNativeFetchSchedulerHarness({
+        sandboxOverrides: { Event, dispatchEvent },
+      });
+    const activeFetch = (sandbox.fetch as typeof fetch)(
+      "https://api.secpal.dev/v1/me"
+    );
+    void activeFetch.catch(() => undefined);
+    await vi.waitFor(() => expect(plugin.request).toHaveBeenCalledTimes(1));
+    const queuedFetch = (sandbox.fetch as typeof fetch)(
+      "https://api.secpal.dev/v1/customers"
+    );
+    void queuedFetch.catch(() => undefined);
+    listeners.get("nativeAuthLifecycleChanged")?.({ sessionInvalidated: true });
+
+    await expect(queuedFetch).rejects.toMatchObject({
+      code: "SESSION_INVALIDATED",
+    });
+    await expect(activeFetch).rejects.toMatchObject({
+      code: "SESSION_INVALIDATED",
+    });
+    expect(sandbox.__SecPalNativeAuthState).toMatchObject({ active: false });
+    expect(dispatchEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "secpal:native-auth-logout" })
+    );
+    expect(browserFetch).not.toHaveBeenCalled();
   });
 
   it("rejects a native completion observed after the absolute WebView lifetime", async () => {

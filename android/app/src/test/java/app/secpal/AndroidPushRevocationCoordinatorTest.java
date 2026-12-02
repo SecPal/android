@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 @RunWith(RobolectricTestRunner.class)
 public class AndroidPushRevocationCoordinatorTest {
-    private static final String API_ORIGIN = "https://tenant-a.example";
+    private static final String API_ORIGIN = "https://tenant-a.secpal.dev";
     private static final String AUTHORITY = "durable-old-auth-token";
     private static final String TOKEN =
         "fcm-token-one-1234567890abcdefghijklmnopqrstuvwxyz";
@@ -43,6 +43,10 @@ public class AndroidPushRevocationCoordinatorTest {
 
     @Before
     public void setUp() throws Exception {
+        setUp(false);
+    }
+
+    private void setUp(boolean deferredSessionRelease) throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         preferences = context.getSharedPreferences(
             "push-revocation-" + System.nanoTime(),
@@ -61,12 +65,71 @@ public class AndroidPushRevocationCoordinatorTest {
         AndroidPushIdentityStorage.State registered = storage.markRegistered(
             storage.snapshot(),
             "a".repeat(64),
-            "b".repeat(64)
+            "b".repeat(64),
+            AUTHORITY
         );
         revokedInstallationId = registered.installationId();
-        storage.retainCurrentRegistrationForRevocation(AUTHORITY, false);
+        storage.retainCurrentRegistrationForRevocation(AUTHORITY, deferredSessionRelease);
         transport = new FakeTransport();
         publisher = new RecordingPublisher();
+    }
+
+    @Test
+    public void releaseWaitsForDefinitivePushCleanupAndRetriesLogoutAfterRestart()
+        throws Exception {
+        setUp(true);
+        storage.sessionReleaseJournal().request(API_ORIGIN, AUTHORITY);
+        transport.statusCode = 503;
+        AtomicInteger logoutAttempts = new AtomicInteger();
+        NativeAuthDeferredSessionRelease.Transport logout = (origin, authority, cancellation) -> {
+            assertEquals(API_ORIGIN, origin);
+            assertEquals(AUTHORITY, authority);
+            if (logoutAttempts.incrementAndGet() == 1) {
+                throw new NativeAuthHttpException("fixture logout temporarily unavailable", 503);
+            }
+        };
+        var cancellation = new NativeAuthHttpClient.CancellationSignal();
+        releaseCoordinator(logout).drain(null, null, cancellation);
+        assertEquals(0, logoutAttempts.get());
+        assertTrue(storage.sessionReleaseJournal().contains(API_ORIGIN, AUTHORITY));
+        assertEquals(revokedInstallationId, transport.installationId);
+
+        storage = createStorage();
+        transport.statusCode = 204;
+        releaseCoordinator(logout).drain(null, null, cancellation);
+        assertEquals(1, logoutAttempts.get());
+        assertEquals(1, storage.sessionReleaseJournal().pending().size());
+        assertFalse(storage.load().hasPendingRevocation());
+
+        storage = createStorage();
+        releaseCoordinator(logout).drain(null, null, cancellation);
+        assertEquals(2, transport.callCount);
+        assertEquals(2, logoutAttempts.get());
+        assertTrue(storage.sessionReleaseJournal().pending().isEmpty());
+    }
+
+    @Test
+    public void definitiveCleanupPersistsDeferredReleaseEvenOnLateCancellation()
+        throws Exception {
+        for (int status : new int[] {204, 403}) {
+            setUp(true);
+            transport.statusCode = status;
+            NativeAuthHttpClient.CancellationSignal cancellation =
+                new NativeAuthHttpClient.CancellationSignal();
+            transport.beforeResponse = cancellation::cancel;
+            assertEquals(
+                AndroidPushRevocationCoordinator.Outcome.Kind.CANCELLED,
+                coordinator().retry(cancellation).kind()
+            );
+            assertFalse(createStorage().load().hasPendingRevocation());
+            var journal = new NativeAuthSessionReleaseJournal(preferences, cipher);
+            var releases = journal.pending();
+            assertEquals(1, releases.size());
+            assertEquals(API_ORIGIN, releases.get(0).origin);
+            assertEquals(AUTHORITY, releases.get(0).authority);
+            coordinator().retry(new NativeAuthHttpClient.CancellationSignal());
+            assertEquals(1, journal.pending().size());
+        }
     }
 
     @Test
@@ -335,7 +398,8 @@ public class AndroidPushRevocationCoordinatorTest {
         storage.markRegistered(
             storage.snapshot(),
             "c".repeat(64),
-            "d".repeat(64)
+            "d".repeat(64),
+            "fixture-bearer"
         );
         String newerInstallationId =
             "00000000-0000-4000-8000-999999999999";
@@ -428,6 +492,16 @@ public class AndroidPushRevocationCoordinatorTest {
 
     private AndroidPushRevocationCoordinator coordinator() {
         return new AndroidPushRevocationCoordinator(storage, transport, publisher);
+    }
+
+    private NativeAuthDeferredSessionRelease releaseCoordinator(
+        NativeAuthDeferredSessionRelease.Transport logout
+    ) {
+        var rebind = new AndroidPushRebindCoordinator(storage, coordinator(), status -> {});
+        return new NativeAuthDeferredSessionRelease(
+            storage.sessionReleaseJournal(), rebind::completeSessionRelease, logout,
+            (origin, candidate, revision, cancellation) -> { throw new AssertionError("Unexpected adoption release"); }
+        );
     }
 
     private AndroidPushIdentityStorage createStorage() {

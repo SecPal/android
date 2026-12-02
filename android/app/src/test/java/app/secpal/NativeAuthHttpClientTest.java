@@ -9,6 +9,7 @@ import android.util.Base64;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayInputStream;
@@ -29,6 +30,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -37,6 +39,173 @@ import org.robolectric.RobolectricTestRunner;
 @RunWith(RobolectricTestRunner.class)
 public class NativeAuthHttpClientTest {
     private static final String REDIRECT_SOURCE_PATH = "/v1/employees/employee-1/employment-periods";
+    private static final String MEMBERSHIP_CONTEXT = """
+        {"preference":"ask","memberships":[
+          {"membership_id":"0193c0c4-9c00-7000-8000-000000000001","tenant_name":"Active","status":"active","selected":true},
+          {"membership_id":"0193c0c4-9c00-7000-8000-000000000002","tenant_name":"Planned","status":"planned","selected":false}
+        ]}
+        """;
+
+    @Test
+    public void readsMembershipContextWithTheNativeBearerAtItsExactEndpoint() throws Exception {
+        StubHttpURLConnection[] observed = new StubHttpURLConnection[1];
+        var client = new NativeAuthHttpClient(url -> {
+            observed[0] = new StubHttpURLConnection(
+                url, 200, null, MEMBERSHIP_CONTEXT.getBytes(StandardCharsets.UTF_8), "application/json"
+            );
+            return observed[0];
+        });
+        var context = client.getMembershipContext(
+            "https://api.secpal.dev", "retained-native-secret", new NativeAuthHttpClient.CancellationSignal()
+        );
+        assertEquals("/v1/auth/membership-context", observed[0].getURL().getPath());
+        assertEquals("GET", observed[0].getRequestMethod());
+        assertEquals("Bearer retained-native-secret", observed[0].getRequestProperty("Authorization"));
+        assertEquals("ask", context.getString("preference"));
+        assertTrue(context.getJSONArray("memberships").getJSONObject(0).getBoolean("selected"));
+        assertFalse(context.toString().contains("retained-native-secret"));
+    }
+
+    @Test
+    public void rejectsCounterfeitMembershipAuthorityAndUnexpectedCredentialFields() throws Exception {
+        JSONObject plannedSelection = new JSONObject(MEMBERSHIP_CONTEXT);
+        plannedSelection.getJSONArray("memberships").getJSONObject(0).put("selected", false);
+        plannedSelection.getJSONArray("memberships").getJSONObject(1).put("selected", true);
+        JSONObject surplusCredential = new JSONObject(MEMBERSHIP_CONTEXT).put("token", "do-not-export");
+        JSONObject duplicate = new JSONObject(MEMBERSHIP_CONTEXT);
+        duplicate.getJSONArray("memberships").getJSONObject(1).put(
+            "membership_id", "0193c0c4-9c00-7000-8000-000000000001"
+        );
+        for (JSONObject response : new JSONObject[] {plannedSelection, surplusCredential, duplicate}) {
+            assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipContext(response));
+        }
+    }
+
+    @Test
+    public void membershipAdoptionUsesOnlyDedicatedNativeOperations() throws Exception {
+        String revision = "b00dcc4f-9f7d-4602-8d55-09d99caa15fe";
+        var wire = new JSONObject().put("token", "new-native-secret")
+            .put("prepare_expires_at", "2026-12-01T10:02:00Z");
+        StubHttpURLConnection[] observed = new StubHttpURLConnection[1];
+        var client = new NativeAuthHttpClient(url -> {
+            boolean preparation = url.getPath().equals("/v1/auth/token/membership-context");
+            boolean context = url.getPath().equals("/v1/auth/membership-context");
+            observed[0] = new StubHttpURLConnection(url, preparation || context ? 200 : 204, null,
+                (preparation ? wire.toString() : context ? MEMBERSHIP_CONTEXT : "").getBytes(StandardCharsets.UTF_8),
+                "application/json") {
+                @Override public String getHeaderField(String name) {
+                    return context && "SecPal-Adoption-Revision".equalsIgnoreCase(name)
+                        ? revision : super.getHeaderField(name);
+                }
+            };
+            return observed[0];
+        });
+        String origin = "https://api.secpal.dev";
+        String selected = "0193c0c4-9c00-7000-8000-000000000001";
+        var cancellation = new NativeAuthHttpClient.CancellationSignal();
+        var context = client.readMembershipContext(origin, "old-native-secret", cancellation);
+        assertEquals(revision, context.revision());
+        assertFalse(context.context().toString().contains(revision));
+        String candidate = client.prepareMembership(origin, "old-native-secret", revision, selected, cancellation);
+        assertEquals("PUT", observed[0].getRequestMethod());
+        assertEquals("Bearer old-native-secret", observed[0].getRequestProperty("Authorization"));
+        JSONObject body = new JSONObject(new String(observed[0].getWrittenRequestBody(), StandardCharsets.UTF_8));
+        assertEquals(selected, body.getString("membership_id"));
+        assertEquals(revision, body.getString("revision"));
+        assertEquals("new-native-secret", candidate);
+        client.confirmMembership(origin, candidate, revision, cancellation);
+        String adoptionPath = "/v1/auth/token/membership-context/adoptions/" + revision;
+        assertEquals(adoptionPath + "/confirm", observed[0].getURL().getPath());
+        assertEquals("POST", observed[0].getRequestMethod());
+        assertEquals("Bearer new-native-secret", observed[0].getRequestProperty("Authorization"));
+        client.cancelMembership(origin, candidate, revision, cancellation);
+        assertEquals(adoptionPath, observed[0].getURL().getPath());
+        assertEquals("DELETE", observed[0].getRequestMethod());
+        assertThrows(NativeAuthHttpException.class, () -> client.request(
+            origin, "old-native-secret", "PUT",
+            "/v1/auth/token/membership-context", "e30=", "application/json", "application/json"
+        ));
+        assertThrows(NativeAuthHttpException.class, () -> client.request(
+            origin, candidate, "POST", adoptionPath + "/confirm", "", null, "application/json"
+        ));
+    }
+
+    @Test
+    public void rejectsAnImmediateMembershipAuthorityFromThePreparationEndpoint() throws Exception {
+        var wire = new JSONObject().put("token", "new-native-secret")
+            .put("membership_context", new JSONObject(MEMBERSHIP_CONTEXT));
+        var client = new NativeAuthHttpClient(url -> new StubHttpURLConnection(
+            url, 200, null, wire.toString().getBytes(StandardCharsets.UTF_8), "application/json"
+        ));
+        assertThrows(JSONException.class, () -> client.prepareMembership(
+            "https://api.secpal.dev", "old-native-secret", "b00dcc4f-9f7d-4602-8d55-09d99caa15fe",
+            "0193c0c4-9c00-7000-8000-000000000001", new NativeAuthHttpClient.CancellationSignal()
+        ));
+    }
+
+    @Test
+    public void membershipProjectionAdmitsScopedAvailabilityAndRejectsExpiryOrAnotherMembership()
+        throws Exception {
+        String selected = "0193c0c4-9c00-7000-8000-000000000001";
+        long now = java.time.Instant.parse("2026-12-01T10:00:00Z").toEpochMilli();
+        JSONObject wire = new JSONObject("""
+            {"authorization":{"context":{
+              "membership_id":"0193c0c4-9c00-7000-8000-000000000001",
+              "checked_at":"2026-12-01T09:59:45Z","expires_at":"2026-12-01T10:00:15Z"
+            },"collections":{"customers":"scoped","sites":"none","employees":"none","establishments":"none","activity_logs":"none"},
+            "targetless_actions":[],"administration":{"read":"none","assign_permission":"none","assign_role":"none","assign_scope":"none","revoke":"none"}}}
+            """);
+        var permission = NativeAuthHttpClient.parseMembershipAuthorization(wire, selected, false, now);
+        assertEquals("scoped", permission.getJSONObject("authorization").getJSONObject("collections").getString("customers"));
+        assertTrue(NativeAuthHttpClient.parseMembershipAuthorization(wire, selected, false, now + 15_000)
+            .isNull("authorization"));
+        assertTrue(NativeAuthHttpClient.parseMembershipAuthorization(
+            wire, "0193c0c4-9c00-7000-8000-000000000002", false, now
+        ).isNull("authorization"));
+        wire.getJSONObject("authorization").put("token", "do-not-export");
+        assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipAuthorization(wire, selected, false, now));
+    }
+
+    @Test
+    public void membershipProjectionDiscardsOverlongLeases() throws Exception {
+        var wire = new JSONObject("""
+            {"authorization":{"context":{
+              "membership_id":"0193c0c4-9c00-7000-8000-000000000001",
+              "checked_at":"2026-12-01T10:00:00Z","expires_at":"2026-12-01T10:00:31Z"
+            },"actions":["customers.delete"]}}
+            """);
+        long now = java.time.Instant.parse("2026-12-01T10:00:00Z").toEpochMilli();
+        assertTrue(NativeAuthHttpClient.parseMembershipAuthorization(
+            wire, "0193c0c4-9c00-7000-8000-000000000001", true, now
+        ).isNull("authorization"));
+    }
+
+    @Test
+    public void membershipProjectionRejectsIncompleteCoverageAndUndeclaredActions() throws Exception {
+        var wire = new JSONObject("""
+            {"authorization":{"context":{
+              "membership_id":"0193c0c4-9c00-7000-8000-000000000001",
+              "checked_at":"2026-12-01T10:00:00Z","expires_at":"2026-12-01T10:00:30Z"
+            },"collections":{"customers":"scoped"},"targetless_actions":[],
+            "administration":{"read":"none","assign_permission":"none","assign_role":"none","assign_scope":"none","revoke":"none"}}}
+            """);
+        String member = "0193c0c4-9c00-7000-8000-000000000001";
+        long now = java.time.Instant.parse("2026-12-01T10:00:00Z").toEpochMilli();
+        assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipAuthorization(wire, member, false, now));
+        JSONObject authorization = wire.getJSONObject("authorization");
+        authorization.getJSONObject("collections")
+            .put("sites", "none").put("employees", "none").put("establishments", "none").put("activity_logs", "none");
+        authorization.getJSONObject("administration").remove("assign_scope");
+        assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipAuthorization(wire, member, false, now));
+        authorization.getJSONObject("administration").put("assign_scope", "none");
+        authorization.getJSONArray("targetless_actions").put("customers.delete");
+        assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipAuthorization(wire, member, false, now));
+        authorization.remove("collections");
+        authorization.remove("administration");
+        authorization.remove("targetless_actions");
+        authorization.put("actions", new org.json.JSONArray().put("sites.update").put("sites.update"));
+        assertThrows(JSONException.class, () -> NativeAuthHttpClient.parseMembershipAuthorization(wire, member, true, now));
+    }
 
     @Test
     public void snapshotValidatorAndConditionalEditStatusesCrossTheNativeTransportUnchanged() throws Exception {

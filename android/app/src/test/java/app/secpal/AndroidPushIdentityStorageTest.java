@@ -18,6 +18,9 @@ import android.content.SharedPreferences;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Test;
@@ -26,11 +29,108 @@ import org.robolectric.RobolectricTestRunner;
 
 @RunWith(RobolectricTestRunner.class)
 public class AndroidPushIdentityStorageTest {
-    private static final String API_ORIGIN = "https://tenant-a.example";
-    private static final String NEXT_API_ORIGIN = "https://tenant-b.example";
+    private static final String API_ORIGIN = "https://tenant-a.secpal.dev";
+    private static final String NEXT_API_ORIGIN = "https://tenant-b.secpal.dev";
     private static final String AUTH_TOKEN = "native-auth-token";
     private static final String TOKEN =
         "fcm-token-one-1234567890abcdefghijklmnopqrstuvwxyz";
+
+    @Test
+    public void pendingReleaseRetainsQuarantinedInstallationAndRecoversOnlyItsExactAuthority()
+        throws Exception {
+        InMemorySharedPreferences preferences = new InMemorySharedPreferences();
+        MemoryCipher cipher = new MemoryCipher();
+        AtomicInteger ids = new AtomicInteger();
+        AndroidPushIdentityStorage original = createStorage(preferences, cipher, ids);
+        String installationId = original.bindRuntime(API_ORIGIN, 3).installationId();
+        original.recordToken(API_ORIGIN, 3, installationId, TOKEN);
+        original.markRegistered(original.snapshot(), fingerprint('a'), fingerprint('b'), AUTH_TOKEN);
+        original.sessionReleaseJournal().request(API_ORIGIN, AUTH_TOKEN);
+
+        AndroidPushIdentityStorage unavailable = createStorage(preferences, new TokenCipher() {
+            @Override
+            public EncryptedTokenPayload encrypt(String plaintext) throws TokenStorageException {
+                return cipher.encrypt(plaintext);
+            }
+
+            @Override
+            public String decrypt(EncryptedTokenPayload encrypted) throws TokenStorageException {
+                throw new TokenStorageException("fixture temporarily unavailable key", null);
+            }
+        }, ids);
+        try {
+            unavailable.retainRegistrationForRelease(API_ORIGIN, AUTH_TOKEN);
+            fail("Unreadable push state cannot prove cleanup");
+        } catch (TokenStorageException expected) {
+            assertTrue(unavailable.requiresTokenRotation());
+        }
+
+        AndroidPushIdentityStorage recovered = createStorage(preferences, cipher, ids);
+        assertTrue(recovered.sessionReleaseJournal().contains(API_ORIGIN, AUTH_TOKEN));
+        assertFalse(recovered.retainRegistrationForRelease(NEXT_API_ORIGIN, AUTH_TOKEN));
+        assertFalse(recovered.retainRegistrationForRelease(API_ORIGIN, "later-session-bearer"));
+        assertTrue(recovered.retainRegistrationForRelease(API_ORIGIN, AUTH_TOKEN));
+        assertTrue(recovered.load().hasPendingRevocation(API_ORIGIN, installationId, AUTH_TOKEN));
+    }
+
+    @Test
+    public void twoStorageInstancesCannotLoseAConcurrentStagedRebind() throws Exception {
+        InMemorySharedPreferences preferences = new InMemorySharedPreferences();
+        MemoryCipher cipher = new MemoryCipher();
+        AtomicInteger ids = new AtomicInteger();
+        AndroidPushIdentityStorage rebind = createStorage(preferences, cipher, ids);
+        String identity = rebind.bindRuntime(API_ORIGIN, 3).installationId();
+        rebind.recordToken(API_ORIGIN, 3, identity, TOKEN);
+        rebind.markRegistered(rebind.snapshot(), fingerprint('a'), fingerprint('b'), "fixture-bearer");
+        CountDownLatch saving = new CountDownLatch(1);
+        CountDownLatch finishWrite = new CountDownLatch(1);
+        AndroidPushIdentityStorage registration = createStorage(preferences, new TokenCipher() {
+            @Override
+            public EncryptedTokenPayload encrypt(String plaintext) throws TokenStorageException {
+                saving.countDown();
+                try {
+                    assertTrue(finishWrite.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(exception);
+                }
+                return cipher.encrypt(plaintext);
+            }
+
+            @Override
+            public String decrypt(EncryptedTokenPayload payload) throws TokenStorageException {
+                return cipher.decrypt(payload);
+            }
+        }, ids);
+        var refresh = new FutureTask<>(
+            () -> registration.recordToken(API_ORIGIN, 3, identity, TOKEN + "-updated")
+        );
+        var stage = new FutureTask<Void>(() -> {
+            rebind.prepareRuntimeRebind(NEXT_API_ORIGIN, AUTH_TOKEN);
+            return null;
+        });
+        Thread refreshThread = new Thread(refresh);
+        Thread stageThread = new Thread(stage);
+        refreshThread.start();
+        try {
+            assertTrue(saving.await(5, TimeUnit.SECONDS));
+            stageThread.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (!stage.isDone() && stageThread.getState() != Thread.State.BLOCKED
+                && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+            }
+            assertTrue(stage.isDone() || stageThread.getState() == Thread.State.BLOCKED);
+        } finally {
+            finishWrite.countDown();
+        }
+        refresh.get(5, TimeUnit.SECONDS);
+        stage.get(5, TimeUnit.SECONDS);
+        AndroidPushIdentityStorage.State stored = rebind.load();
+        assertEquals(TOKEN + "-updated", stored.token());
+        assertEquals(NEXT_API_ORIGIN, stored.pendingRebindApiOrigin());
+        assertEquals(AUTH_TOKEN, stored.pendingRebindAuthToken());
+    }
 
     @Test
     public void runtimeOriginRequiresCanonicalBareHttpsOrigin() throws Exception {
@@ -39,27 +139,27 @@ public class AndroidPushIdentityStorageTest {
         );
 
         AndroidPushIdentityStorage.State bound = storage.bindRuntime(
-            " HTTPS://Tenant-A.Example:443 ",
+            " HTTPS://Tenant-A.SecPal.Dev:443 ",
             3
         );
 
         assertEquals(API_ORIGIN, bound.apiOrigin());
         assertEquals(
-            "https://tenant-a.example:8443",
+            "https://tenant-a.secpal.dev:8443",
             createStorage(new InMemorySharedPreferences())
-                .bindRuntime("https://Tenant-A.Example:8443", 3)
+                .bindRuntime("https://Tenant-A.SecPal.Dev:8443", 3)
                 .apiOrigin()
         );
 
         String[] invalidOrigins = {
             null,
-            "http://tenant-a.example",
-            "https://tenant-a.example/",
-            "https://tenant-a.example/v1",
-            "https://tenant-a.example?tenant=a",
-            "https://tenant-a.example#tenant-a",
-            "https://user@tenant-a.example",
-            "tenant-a.example"
+            "http://tenant-a.secpal.dev",
+            "https://tenant-a.secpal.dev/",
+            "https://tenant-a.secpal.dev/v1",
+            "https://tenant-a.secpal.dev?tenant=a",
+            "https://tenant-a.secpal.dev#tenant-a",
+            "https://user@tenant-a.secpal.dev",
+            "tenant-a.secpal.dev"
         };
         for (String invalidOrigin : invalidOrigins) {
             try {
@@ -69,7 +169,16 @@ public class AndroidPushIdentityStorageTest {
             } catch (TokenStorageException expected) {
                 assertTrue(expected.getCause() instanceof IllegalArgumentException);
             }
+            assertNull(
+                AndroidPushIdentityStorage.normalizeApiOrigin(invalidOrigin)
+            );
         }
+        assertEquals(
+            API_ORIGIN,
+            AndroidPushIdentityStorage.normalizeApiOrigin(
+                " HTTPS://Tenant-A.SecPal.Dev:443 "
+            )
+        );
     }
 
     @Test
@@ -309,6 +418,57 @@ public class AndroidPushIdentityStorageTest {
     }
 
     @Test
+    public void runtimeRebindPreparationRejectsAChangedBinding()
+        throws Exception {
+        AndroidPushIdentityStorage storage = createStorage(
+            new InMemorySharedPreferences()
+        );
+        AndroidPushIdentityStorage.State registered = registerCurrentIdentity(
+            storage
+        );
+
+        AndroidPushIdentityStorage.Snapshot stale = storage.snapshot();
+        storage.bindRuntime(NEXT_API_ORIGIN, 4, AUTH_TOKEN);
+        storage.clearPendingRevocation(
+            API_ORIGIN,
+            registered.installationId(),
+            AUTH_TOKEN
+        );
+
+        try {
+            storage.prepareRuntimeRebind(
+                "https://tenant-c.secpal.dev",
+                AUTH_TOKEN,
+                stale
+            );
+            fail("Expected changed runtime binding failure");
+        } catch (TokenStorageException expected) {
+            assertTrue(expected.getCause() instanceof IllegalStateException);
+        }
+        try {
+            storage.retainCurrentRegistrationForRevocation(
+                AUTH_TOKEN,
+                false,
+                stale
+            );
+            fail("Expected changed runtime binding failure");
+        } catch (TokenStorageException expected) {
+            assertTrue(expected.getCause() instanceof IllegalStateException);
+        }
+        try {
+            storage.bindRuntime("https://tenant-c.secpal.dev", 5, AUTH_TOKEN, stale);
+            fail("Expected changed runtime binding failure");
+        } catch (TokenStorageException expected) {
+            assertTrue(expected.getCause() instanceof IllegalStateException);
+        }
+
+        AndroidPushIdentityStorage.State current = storage.load();
+        assertEquals(NEXT_API_ORIGIN, current.apiOrigin());
+        assertFalse(current.hasPendingRebind());
+        assertNotEquals(registered.installationId(), current.installationId());
+    }
+
+    @Test
     public void runtimeRebindPreparationWithoutAuthorityFailsClosed()
         throws Exception {
         AndroidPushIdentityStorage storage = createStorage(
@@ -336,10 +496,10 @@ public class AndroidPushIdentityStorageTest {
         registerCurrentIdentity(storage);
         storage.prepareRuntimeRebind(NEXT_API_ORIGIN, AUTH_TOKEN);
 
-        storage.cancelPreparedRuntimeRebind("https://tenant-c.example");
+        storage.cancelPreparedRuntimeRebind("https://tenant-c.secpal.dev", storage.snapshot());
         assertTrue(storage.load().hasPendingRebind());
 
-        storage.cancelPreparedRuntimeRebind(NEXT_API_ORIGIN);
+        storage.cancelPreparedRuntimeRebind(NEXT_API_ORIGIN, storage.snapshot());
         assertFalse(storage.load().hasPendingRebind());
     }
 
@@ -532,7 +692,8 @@ public class AndroidPushIdentityStorageTest {
         AndroidPushIdentityStorage.State registered = storage.markRegistered(
             storage.snapshot(),
             fingerprint,
-            fingerprint('c')
+            fingerprint('c'),
+            "fixture-bearer"
         );
 
         assertFalse(registered.needsRegistration(fingerprint));
@@ -556,7 +717,8 @@ public class AndroidPushIdentityStorageTest {
         AndroidPushIdentityStorage.State registered = storage.markRegistered(
             storage.snapshot(),
             fingerprint('a'),
-            fingerprint('c')
+            fingerprint('c'),
+            "fixture-bearer"
         );
 
         AndroidPushIdentityStorage.State rotated = storage.recordToken(
@@ -596,7 +758,8 @@ public class AndroidPushIdentityStorageTest {
         AndroidPushIdentityStorage.State registered = storage.markRegistered(
             storage.snapshot(),
             fingerprint('a'),
-            fingerprint('c')
+            fingerprint('c'),
+            "fixture-bearer"
         );
         assertTrue(registered.hasServerRegistration());
         assertTrue(registered.isReconfigurationRequired());
@@ -1053,7 +1216,8 @@ public class AndroidPushIdentityStorageTest {
         return storage.markRegistered(
             storage.snapshot(),
             fingerprint('a'),
-            fingerprint('c')
+            fingerprint('c'),
+            "fixture-bearer"
         );
     }
 
@@ -1181,7 +1345,8 @@ public class AndroidPushIdentityStorageTest {
 
                 @Override
                 public Editor putLong(String key, long value) {
-                    throw new UnsupportedOperationException();
+                    values.put(key, value);
+                    return this;
                 }
 
                 @Override
@@ -1209,7 +1374,14 @@ public class AndroidPushIdentityStorageTest {
 
         @Override
         public long getLong(String key, long defaultValue) {
-            throw new UnsupportedOperationException();
+            Object value = values.get(key);
+            if (value == null) {
+                return defaultValue;
+            }
+            if (!(value instanceof Long)) {
+                throw new ClassCastException(key + " is not a Long");
+            }
+            return (Long) value;
         }
 
         @Override
