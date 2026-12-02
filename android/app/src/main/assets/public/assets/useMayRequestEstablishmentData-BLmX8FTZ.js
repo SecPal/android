@@ -1,0 +1,1 @@
+import{er as e}from"./index-BEahekw_.js";import{n as t}from"./useUserCapabilities-DANBPxfK.js";function n(){let{organization:n}=t();return n||e().kind===`native-bridge`}export{n as t};

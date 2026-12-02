@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: CC0-1.0
 
 # Pinned SecPal/frontend revision for the packaged Android web assets.
-14d67a7478a9d3671b61767643266fffd1995653
+b543c0bf8b1979520cbcbbe17ca3ff6c25bbbdec
