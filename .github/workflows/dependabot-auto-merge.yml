@@ -25,9 +25,9 @@ on:
       - edited
       - converted_to_draft
 
-# Ensure only one auto-merge runs at a time per PR
+# Cancel redundant runs for the same head. Delayed events for older heads use a different group.
 concurrency:
-  group: ${{ github.repository }}-dependabot-auto-merge-${{ github.event.pull_request.number }}
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
   cancel-in-progress: true
 
 # Required permissions for dependabot auto-merge

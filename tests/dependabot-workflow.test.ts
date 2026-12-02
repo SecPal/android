@@ -11,11 +11,14 @@ it("grants the accepted callee its read ceiling with phase two and complete stat
     readFileSync(".github/workflows/dependabot-auto-merge.yml", "utf8")
   ) as {
     on: { pull_request_target: { types: string[] } };
-    concurrency: { "cancel-in-progress": boolean };
+    concurrency: { group: string; "cancel-in-progress": boolean };
     permissions: Record<string, string>;
     jobs: Record<string, { uses: string; with: Record<string, string> }>;
   };
   expect(workflow.concurrency["cancel-in-progress"]).toBe(true);
+  expect(workflow.concurrency.group).toBe(
+    "dependabot-auto-merge-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}"
+  );
   for (const event of [
     "opened",
     "synchronize",
