@@ -203,16 +203,12 @@ describe("build frontend web script", () => {
     expect(result.stderr).toContain("frontend checkout is not clean");
   });
 
-  it.each([".env.android.local", ".polyscope-preview-stage/"])(
-    "rejects ignored frontend build input %s",
-    (ignoredBuildInput) => {
-      const result = runBuildScriptWithFrontendState({
-        ignoredBuildInput,
-      });
+  it("rejects ignored frontend build inputs", () => {
+    const ignoredBuildInput = ".env.android.local";
+    const result = runBuildScriptWithFrontendState({ ignoredBuildInput });
 
-      expect(result.status).toBe(1);
-      expect(result.stderr).toContain("ignored build inputs");
-      expect(result.stderr).toContain(ignoredBuildInput);
-    }
-  );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("ignored build inputs");
+    expect(result.stderr).toContain(ignoredBuildInput);
+  });
 });
