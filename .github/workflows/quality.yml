@@ -38,7 +38,7 @@ jobs:
 
   markdown-lint:
     name: Markdown Lint
-    uses: SecPal/.github/.github/workflows/reusable-markdown-lint.yml@663706d3fdabc879654057eb52f9fa74460f1267 # v1.1.3
+    uses: SecPal/.github/.github/workflows/reusable-markdown-lint.yml@90c74e57ce59da3e7b7c2678b59e41f21c656752 # v1.1.4
     with:
       node-version: "26.11.1"
 
