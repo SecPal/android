@@ -23,7 +23,7 @@ jobs:
 
   reuse:
     name: Check REUSE Compliance
-    uses: SecPal/.github/.github/workflows/reusable-reuse.yml@663706d3fdabc879654057eb52f9fa74460f1267 # v1.1.3
+    uses: SecPal/.github/.github/workflows/reusable-reuse.yml@ddfc0fcee8592eb4523f633e23daa7d329f77c6c # v1.1.5
 
   license-compatibility:
     name: Check License Compatibility
