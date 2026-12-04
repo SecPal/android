@@ -14,6 +14,6 @@ permissions:
 jobs:
   pr-size:
     name: Check PR Size
-    uses: SecPal/.github/.github/workflows/reusable-pr-size.yml@663706d3fdabc879654057eb52f9fa74460f1267 # v1.1.3
+    uses: SecPal/.github/.github/workflows/reusable-pr-size.yml@90c74e57ce59da3e7b7c2678b59e41f21c656752 # v1.1.4
     with:
       max-lines: 600
